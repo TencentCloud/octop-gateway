@@ -1,22 +1,31 @@
 """Feishu (Lark) channel implementation via lark-oapi SDK.
 
 Connects to Feishu using WebSocket for receiving messages and REST API for
-sending. Supports text, images, and file messages in both DM and group chats.
+sending. Supports text, images, videos, and files in both DM and group chats.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
+import importlib
 import json
 import logging
+import mimetypes
 import re
+import shutil
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, ClassVar
 from urllib.parse import quote, urlparse
 
@@ -38,10 +47,71 @@ from octop_gateway.models import (
     ImageContent,
     InboundMessage,
     TextContent,
+    VideoContent,
 )
 from octop_gateway.push_routing import alias_subject_fields
 
 logger = logging.getLogger(__name__)
+
+_delivered_videos: ContextVar[set[bytes] | None] = ContextVar("feishu_delivered_videos", default=None)
+
+
+def _video_preview(data: bytes) -> tuple[bytes, int | None]:
+    """Return a non-black MP4 frame and duration in milliseconds, when available."""
+    ffmpeg = shutil.which("ffmpeg")
+    try:
+        if not ffmpeg:
+            ffmpeg = str(importlib.import_module("imageio_ffmpeg").get_ffmpeg_exe())
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "video.mp4"
+            source.write_bytes(data)
+            result = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-threads",
+                    "1",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-f",
+                    "mov",
+                    "-t",
+                    "5",
+                    "-i",
+                    str(source),
+                    "-map",
+                    "0:v:0",
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-filter_threads",
+                    "1",
+                    "-vf",
+                    "fps=3,scale='min(480,iw)':-2,blackframe=0:32,"
+                    "metadata=select:key=lavfi.blackframe.pblack:value=98:function=less",
+                    "-frames:v",
+                    "1",
+                    "-c:v",
+                    "mjpeg",
+                    "-f",
+                    "image2pipe",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+    except (ImportError, OSError, RuntimeError, subprocess.TimeoutExpired):
+        logger.debug("Feishu video preview could not be generated", exc_info=True)
+        return b"", None
+    match = re.search(rb"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", result.stderr)
+    duration = None
+    if match:
+        hours, minutes, seconds = match.groups()
+        duration = round((int(hours) * 3600 + int(minutes) * 60 + float(seconds)) * 1000)
+    return (result.stdout if result.returncode == 0 else b""), duration
+
 
 # Feishu / Lark API base URLs
 _API_BASE = "https://open.feishu.cn/open-apis"
@@ -787,6 +857,13 @@ class FeishuChannel(BaseChannel):
 
         return {"zh_cn": {"content": content_rows}}
 
+    async def _process_inbound(self, message: InboundMessage, subject: ChannelSubject) -> bool:
+        token = _delivered_videos.set(set())
+        try:
+            return await super()._process_inbound(message, subject)
+        finally:
+            _delivered_videos.reset(token)
+
     async def _send_content(self, subject: ChannelSubject, parts: list[ContentPart]) -> None:
         """Send rich content parts (text, images, files) to Feishu.
 
@@ -816,13 +893,15 @@ class FeishuChannel(BaseChannel):
 
         For images: reads bytes via MediaBackend, uploads to Feishu image API,
         sends image message with the resulting image_key.
-        For files/audio: same flow with the file API.
+        For videos, files, and audio: same flow with the file API.
         """
         try:
             if isinstance(media, ImageContent):
                 image_key = await self._upload_image_to_feishu(media)
                 content = json.dumps({"image_key": image_key})
                 await self._deliver(subject, msg_type="image", content=content)
+            elif isinstance(media, VideoContent) and (media.data or media.local_path):
+                await self._send_video(subject, media)
             elif isinstance(media, FileContent | AudioContent):
                 file_key = await self._upload_file_to_feishu(media)
                 filename = media.filename if isinstance(media, FileContent) else "audio"
@@ -842,10 +921,12 @@ class FeishuChannel(BaseChannel):
             label = self._get_media_label(media)
             if url:
                 await self._send_text(subject, f"[Attachment: {url}]")
+            elif isinstance(media, VideoContent):
+                await self._send_text(subject, f"[{label} (delivery failed)]")
             elif getattr(media, "local_path", None):
                 await self._send_text(subject, f"[{label} (local upload failed)]")
 
-    async def _deliver(self, subject: ChannelSubject, *, msg_type: str, content: str) -> None:
+    async def _deliver(self, subject: ChannelSubject, *, msg_type: str, content: str) -> dict[str, Any]:
         """Route one outbound message, staying inside the originating thread.
 
         Messages that arrived in a Feishu thread are answered with the reply
@@ -860,7 +941,7 @@ class FeishuChannel(BaseChannel):
         if thread_id and reply_to:
             data = await self._reply_message(reply_to, msg_type=msg_type, content=content)
             if data.get("code") == 0:
-                return
+                return data
             logger.warning(
                 "Feishu thread reply failed (code=%s), falling back to chat send: thread=%s",
                 data.get("code"),
@@ -868,7 +949,7 @@ class FeishuChannel(BaseChannel):
             )
 
         receive_id = str(meta.get("to_handle") or "") or subject.subject_id
-        await self._send_message(
+        return await self._send_message(
             receive_id=receive_id,
             receive_id_type=self._resolve_receive_id_type(receive_id, meta),
             msg_type=msg_type,
@@ -981,7 +1062,7 @@ class FeishuChannel(BaseChannel):
             fields={"image_type": "message"},
             file_field="image",
             file_data=data,
-            filename="image.png",
+            filename="image.jpg" if mime == "image/jpeg" else "image.png",
             content_type=mime or "image/png",
         )
 
@@ -1013,13 +1094,67 @@ class FeishuChannel(BaseChannel):
             file_type = "opus"
             content_type = media.mime_type or mime or "audio/ogg"
 
+        return await self._upload_file_payload(data, filename=filename, content_type=content_type, file_type=file_type)
+
+    async def _send_video(self, subject: ChannelSubject, media: VideoContent) -> None:
+        data, mime = await self.load_media_bytes(media)
+        delivered = _delivered_videos.get()
+        digest = hashlib.sha256(data).digest() if delivered is not None else b""
+        if delivered is not None and digest in delivered:
+            return
+
+        content: dict[str, str] = {}
+        duration = media.duration
+        content_type = media.mime_type or mime or "application/octet-stream"
+        content_type = content_type.split(";", 1)[0].strip().lower()
+        is_mp4 = content_type in {"video/mp4", "application/mp4"} or media.filename.lower().endswith(".mp4")
+        if is_mp4:
+            content_type = "video/mp4"
+        extension = ".mp4" if is_mp4 else mimetypes.guess_extension(content_type) or ""
+        filename = media.filename or f"video{extension}"
+        if is_mp4:
+            cover, probed_duration = await asyncio.to_thread(_video_preview, data)
+            if not duration:
+                duration = probed_duration
+            if cover:
+                try:
+                    cover_media = ImageContent(data=base64.b64encode(cover).decode("ascii"), mime_type="image/jpeg")
+                    content["image_key"] = await self._upload_image_to_feishu(cover_media)
+                except RuntimeError:
+                    logger.warning("Feishu video cover upload failed; sending the video", exc_info=True)
+
+        content["file_key"] = await self._upload_file_payload(
+            data,
+            filename=filename,
+            content_type=content_type,
+            file_type="mp4" if is_mp4 else "stream",
+            duration=duration if is_mp4 else None,
+        )
+        receipt = await self._deliver(subject, msg_type="media" if is_mp4 else "file", content=json.dumps(content))
+        if receipt.get("code") != 0:
+            raise RuntimeError(f"Feishu video send failed: code={receipt.get('code')}")
+        if delivered is not None:
+            delivered.add(digest)
+
+    async def _upload_file_payload(
+        self,
+        data: bytes,
+        *,
+        filename: str,
+        content_type: str,
+        file_type: str,
+        duration: int | None = None,
+    ) -> str:
         http = await self._ensure_http()
         token = await self._refresh_token()
         api_url = f"{self._api_base}/im/v1/files"
         headers = {"Authorization": f"Bearer {token}"}
+        fields = {"file_type": file_type, "file_name": filename}
+        if duration is not None and duration > 0:
+            fields["duration"] = str(duration)
 
         form = _build_multipart_form(
-            fields={"file_type": file_type, "file_name": filename},
+            fields=fields,
             file_field="file",
             file_data=data,
             filename=filename,

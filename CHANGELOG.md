@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 飞书可发送本地 MP4，支持封面和时长，并跳过同一轮内已发送成功的相同视频。
+
 ## [1.0.5] - 2026-11-26
 
 ### 新增

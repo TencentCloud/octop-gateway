@@ -72,6 +72,7 @@ class VideoContent(BaseModel):
 
     type: Literal[ContentType.VIDEO] = ContentType.VIDEO
     url: str = ""
+    filename: str = ""
     duration: int | None = None  # milliseconds
     thumbnail_url: str | None = None
     size: int | None = None  # bytes
