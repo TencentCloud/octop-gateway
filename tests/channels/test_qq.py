@@ -1075,6 +1075,76 @@ class TestQQMsgSeq:
         assert fallback_payload["msg_type"] == 0
         assert fallback_payload["content"] == "test fallback"
 
+    @pytest.mark.asyncio
+    async def test_send_text_group_overlength_splits_on_40054007(self) -> None:
+        """Group plain-text send rejected with 40054007 (length) is split and re-sent.
+
+        Issue: TencentCloud/Octop#3249 — a 738-char table reply was rejected by QQ
+        (40054007, "长度超长") on the plain-text path and the whole reply was lost.
+        Expected: catch the length rejection, split by lines, and deliver the
+        remaining parts (msg_seq increments per passive reply).
+        """
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+
+        captured_payloads: list[dict] = []
+        responses: list[tuple[int, str]] = [
+            (400, '{"code":40054007,"message":"消息发送失败, 长度超长"}'),
+            (200, '{"id":"part1"}'),
+            (200, '{"id":"part2"}'),
+        ]
+
+        class _FakeResp:
+            def __init__(self, status: int, body: str) -> None:
+                self._status = status
+                self._body = body
+
+            @property
+            def status(self):
+                return self._status
+
+            async def text(self):
+                return self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                pass
+
+        class _FakeSession:
+            def post(self, url, **kw):
+                status, body = responses.pop(0)
+                captured_payloads.append(kw.get("json"))
+                return _FakeResp(status=status, body=body)
+
+            @property
+            def closed(self):
+                return False
+
+        ch._http = _FakeSession()  # type: ignore[assignment]
+        ch._access_token = "fake_token"
+        ch._token_expires_at = 9999999999.0
+        ch._token_refresh_at = 9999999999.0
+        # This group already learned markdown is not supported → plain-text path.
+        ch._markdown_unsupported.add("group_len")
+
+        long_reply = "统计如下：\n" + "\n".join(
+            f"- 字段{i}=数值{i}，说明若干，用于把这条回复撑到超过 QQ 上限。" for i in range(80)
+        )
+
+        meta = {"msg_type": "group", "msg_id": "msg_len1", "group_openid": "group_len"}
+        await ch._send_text(_qq_subject("group_len", **meta), long_reply)
+
+        assert len(captured_payloads) >= 2, f"expected split re-sends, got {len(captured_payloads)}"
+        assert captured_payloads[0]["msg_type"] == 0
+        assert captured_payloads[0]["content"] == long_reply, "first send must be the full reply"
+        for part in captured_payloads[1:]:
+            assert part["msg_type"] == 0
+            assert part["content"], "split part must not be empty"
+            assert part.get("msg_id") == "msg_len1", "follow-up parts stay passive replies"
+        delivered = "".join(p["content"] for p in captured_payloads[1:])
+        assert delivered == long_reply, "split must preserve the full reply text"
+
 
 class TestQQParseInboundExtended:
     """Additional parse_inbound tests for attachments and metadata."""
