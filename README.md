@@ -108,6 +108,8 @@ Subclass `BaseChannel`, register it with `ChannelManager.add_channel(...)`, and 
 #### Multi-tenant
 Run several channels of the same kind (e.g. two Feishu apps for two teams) — each is isolated by `channel_id`.
 
+For Feishu MP4 previews, install FFmpeg and put it on `PATH`, or install `imageio-ffmpeg` in the gateway environment. Native MP4 delivery also works without frame extraction.
+
 ## How to Use
 
 ### Prerequisites
