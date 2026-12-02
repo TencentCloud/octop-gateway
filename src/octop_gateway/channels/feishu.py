@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from typing import Any, ClassVar
 from urllib.parse import quote, urlparse
@@ -88,6 +89,39 @@ _WS_RECONNECT_STALE_SECONDS = 180.0
 _WS_ACTIVITY_STALE_SECONDS = 3600.0
 _WS_RESTART_BACKOFF_SECONDS = 5.0
 _WS_THREAD_JOIN_TIMEOUT = 10.0
+_WS_LOOP_PROXY_LOCK = threading.Lock()
+
+
+class _ThreadLocalLoopProxy:
+    """Route lark-oapi's module-level loop access to the current thread."""
+
+    def __init__(self, fallback: Any) -> None:
+        self._fallback = fallback
+        self._local = threading.local()
+
+    def bind(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Bind a WebSocket event loop to the current thread."""
+        self._local.loop = loop
+
+    def unbind(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Remove the current thread's binding when it still owns the loop."""
+        if getattr(self._local, "loop", None) is loop:
+            del self._local.loop
+
+    def __getattr__(self, name: str) -> Any:
+        loop = getattr(self._local, "loop", self._fallback)
+        return getattr(loop, name)
+
+
+def _install_thread_local_loop(ws_client_module: Any, loop: asyncio.AbstractEventLoop) -> _ThreadLocalLoopProxy:
+    """Install one process-wide proxy for lark-oapi's thread-local loop access."""
+    with _WS_LOOP_PROXY_LOCK:
+        proxy = getattr(ws_client_module, "loop", None)
+        if not isinstance(proxy, _ThreadLocalLoopProxy):
+            proxy = _ThreadLocalLoopProxy(proxy)
+            ws_client_module.loop = proxy
+        proxy.bind(loop)
+    return proxy
 
 
 @dataclass
@@ -369,10 +403,11 @@ class FeishuChannel(BaseChannel):
         loop = _asyncio.new_event_loop()
         self._ws_loop = loop
         _asyncio.set_event_loop(loop)
+        ws_loop_proxy = None
         try:
             import lark_oapi.ws.client as ws_client_module
 
-            ws_client_module.loop = loop
+            ws_loop_proxy = _install_thread_local_loop(ws_client_module, loop)
         except (ImportError, AttributeError):
             pass
         try:
@@ -382,6 +417,8 @@ class FeishuChannel(BaseChannel):
             # The SDK owns this thread boundary and does not publish an exception contract.
             logger.exception("Feishu WebSocket thread failed")
         finally:
+            if ws_loop_proxy is not None:
+                ws_loop_proxy.unbind(loop)
             self._ws_loop = None
             with contextlib.suppress(Exception):
                 loop.close()
@@ -518,7 +555,9 @@ class FeishuChannel(BaseChannel):
             if client is not None:
                 disconnect = getattr(client, "_disconnect", None)
                 if callable(disconnect):
-                    loop.create_task(disconnect())
+                    pending = disconnect()
+                    if isinstance(pending, Coroutine):
+                        loop.create_task(pending)
             for task in asyncio.all_tasks(loop):
                 task.cancel()
 

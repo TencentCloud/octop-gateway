@@ -13,8 +13,10 @@ Requires: FEISHU_APP_ID and FEISHU_APP_SECRET environment variables
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +24,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from octop_gateway.channels.feishu import FeishuChannel, FeishuConfig
+from octop_gateway.channels.feishu import (
+    FeishuChannel,
+    FeishuConfig,
+    _install_thread_local_loop,
+)
 from octop_gateway.channels.feishu_dedup import FeishuDedupStore
 from octop_gateway.constraints import ChannelConstraints
 from octop_gateway.models import (
@@ -838,6 +844,53 @@ class TestFeishuChannelExtendedUnit:
         ch._ws_reconnecting_since = None
         ch._last_ws_activity_at = time.time()
         assert ch._ws_is_unhealthy() is False
+
+    def test_ws_loop_proxy_awaits_connection_on_its_own_thread(self) -> None:
+        """Each thread drives its own connection through the shared module attribute.
+
+        A live connection owns futures bound to its loop. When two channel
+        threads share one module-level ``loop``, awaiting the other thread's
+        future raises ``... attached to a different loop`` and the receive loop
+        dies. The proxy must route each thread to its own loop instead.
+        """
+        ws_client_module = SimpleNamespace(loop=object())
+        barrier = threading.Barrier(2)
+        outcomes: dict[str, str] = {}
+
+        class _Conn:
+            def __init__(self, owner: asyncio.AbstractEventLoop) -> None:
+                self._owner = owner
+
+            async def recv(self) -> bytes:
+                future = self._owner.create_future()
+                self._owner.call_soon(future.set_result, b"payload")
+                return await future
+
+        def _worker(name: str) -> None:
+            loop = asyncio.new_event_loop()
+            proxy = _install_thread_local_loop(ws_client_module, loop)
+            conn = _Conn(loop)
+            try:
+                barrier.wait(timeout=5)
+
+                async def _receive() -> bytes:
+                    return await conn.recv()
+
+                task = ws_client_module.loop.create_task(_receive())
+                outcomes[name] = ws_client_module.loop.run_until_complete(task).decode()
+            except Exception as exc:
+                outcomes[name] = repr(exc)
+            finally:
+                proxy.unbind(loop)
+                loop.close()
+
+        threads = [threading.Thread(target=_worker, args=(name,)) for name in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert outcomes == {"a": "payload", "b": "payload"}
 
     @pytest.mark.asyncio
     async def test_stop_ws_client_refuses_to_clear_live_thread_without_force(self) -> None:
