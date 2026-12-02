@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 修复多个飞书通道并发运行时共享 lark-oapi 事件循环，导致 WebSocket 接收循环报 `attached to a different loop` 退出的问题。
+
 ## [1.0.5] - 2026-11-26
 
 ### 新增
