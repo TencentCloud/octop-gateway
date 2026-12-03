@@ -116,3 +116,22 @@ def test_non_numeric_port_rejected_with_field_name() -> None:
 def test_string_field_accepts_number() -> None:
     cfg = MQTTConfig.from_dict({"host": "broker", "port": 1883, "username": 42})
     assert cfg.username == "42"
+
+
+def test_plugin_group_switch_retains_adapter_policy_defaults() -> None:
+    from octop_gateway.channels.discord import DiscordConfig
+
+    cfg = DiscordConfig.from_dict({"group_context": {"social_trigger_enabled": False}})
+    assert not cfg.group_context.enabled
+    assert cfg.group_context.visibility == "all"
+    assert cfg.group_context.activation == "mention"
+    assert cfg.plugin_group_settings["social_trigger_enabled"] is False
+    assert "enabled" not in cfg.plugin_group_settings
+    assert "owner_tools_only" not in cfg.plugin_group_settings
+    opted_in = DiscordConfig.from_dict({"group_context": {"social_trigger_enabled": True}})
+    assert opted_in.group_context.enabled
+    generic = FeishuConfig.from_dict(
+        {"group_context": {"enabled": True, "social_trigger_enabled": True, "not_a_switch": "true"}}
+    )
+    assert generic.plugin_group_settings["social_trigger_enabled"] is True
+    assert "not_a_switch" not in generic.plugin_group_settings

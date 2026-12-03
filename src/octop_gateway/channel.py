@@ -18,7 +18,8 @@ import time
 import types
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass, field, fields
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Self, Union, get_args, get_origin, get_type_hints
 from urllib.parse import urlparse
 
@@ -50,8 +51,51 @@ from octop_gateway.utils import Debouncer, close_event_stream, extract_media, ex
 
 logger = logging.getLogger(__name__)
 
+_GROUP_CONTEXT_FIELDS = frozenset(item.name for item in fields(GroupContextConfig))
+_ERROR_PAGE_MIME_TYPES = frozenset(
+    {
+        "text/html",
+        "application/json",
+        "text/plain",
+        "application/xml",
+        "text/xml",
+    }
+)
+
+
+def _plugin_group_settings(data: dict[str, Any]) -> dict[str, bool]:
+    """Extract plugin switches without exposing core group-policy booleans."""
+    return {
+        key: value
+        for key, value in data.items()
+        if key not in _GROUP_CONTEXT_FIELDS and isinstance(key, str) and type(value) is bool
+    }
+
+
 # Type alias for the message processor: takes InboundMessage, yields MessageEvents
 MessageProcessor = Callable[[InboundMessage], AsyncIterator[MessageEvent]]
+
+
+@dataclass
+class InboundReceipt:
+    """Track a dispatch and optionally filter its buffered text before delivery."""
+
+    attempted: bool = False
+    delivered: bool = False
+    text_filter: Callable[[str], str] | None = field(default=None, repr=False, compare=False)
+    input_filter: Callable[[InboundMessage], bool] | None = field(default=None, repr=False, compare=False)
+    suppress_thinking: bool = False
+    text_filter_finish: Callable[[], str] | None = field(default=None, repr=False, compare=False)
+    _text_filter_finished: bool = field(default=False, init=False, repr=False, compare=False)
+
+
+_inbound_receipt: ContextVar[InboundReceipt | None] = ContextVar("inbound_receipt", default=None)
+_inbound_activation: ContextVar[bool] = ContextVar("inbound_activation", default=False)
+
+
+def current_inbound_receipt() -> InboundReceipt | None:
+    """Return the current managed inbound dispatch, if one exists."""
+    return _inbound_receipt.get()
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +245,7 @@ class ChannelConfig:
     show_thinking: bool = False
     show_tool_hints: bool = True
     group_context: GroupContextConfig = field(default_factory=GroupContextConfig)
+    plugin_group_settings: dict[str, bool] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Self:
@@ -240,7 +285,15 @@ class ChannelConfig:
         out = {k: _clean(v) for k, v in data.items() if k in known}
         group_context = out.get("group_context")
         if isinstance(group_context, dict):
-            out["group_context"] = GroupContextConfig.from_dict(group_context)
+            group_field = next(item for item in fields(cls) if item.name == "group_context")
+            defaults = asdict(group_field.default_factory())  # type: ignore[misc]
+            plugin_settings = _plugin_group_settings(group_context)
+            if "enabled" not in group_context and any(plugin_settings.values()):
+                # An explicitly enabled plugin switch opts into group ingestion;
+                # unrelated partial policy fields keep the adapter's safe default.
+                defaults["enabled"] = True
+            out["group_context"] = GroupContextConfig.from_dict({**defaults, **group_context})
+            out["plugin_group_settings"] = plugin_settings
         for alias, canonical in cls.field_aliases.items():  # type: ignore[attr-defined]
             if canonical in known and not out.get(canonical) and data.get(alias):
                 out[canonical] = _clean(data[alias])
@@ -349,7 +402,9 @@ class BaseChannel(ABC):
         self._http: aiohttp.ClientSession | None = None
         # Set by ChannelManager
         self._enqueue_callback: Callable[[Any], None] | None = None
+        self._inbound_admission_enabled = False
         self._group_context = GroupContextManager(config.group_context if config is not None else None)
+        self._plugin_group_settings = dict(config.plugin_group_settings) if config is not None else {}
 
         # Platform constraints
         self._constraints = constraints or self._default_constraints()
@@ -364,6 +419,36 @@ class BaseChannel(ABC):
         # Subject registry: auto-populated on first interaction
         self._known_subjects: dict[str, ChannelSubject] = {}
         self._on_new_subject: Callable[[ChannelSubject], None] | None = None
+        self.last_inbound_at: float | None = None
+        self.last_outbound_at: float | None = None
+        self.reconnect_count = 0
+        self.last_reconnect_at: float | None = None
+        self.dropped_duplicate = 0
+        self.dropped_stale = 0
+
+    def note_inbound(self) -> None:
+        """Record that a user message was accepted for processing."""
+        self.last_inbound_at = time.time()
+
+    def note_outbound(self) -> None:
+        """Record that a reply was handed to the platform."""
+        self.last_outbound_at = time.time()
+
+    def note_reconnect(self) -> None:
+        """Record one transport reconnect."""
+        self.reconnect_count += 1
+        self.last_reconnect_at = time.time()
+
+    def health_metrics(self) -> dict[str, Any]:
+        """Counters for /health and the channel card. No message content."""
+        return {
+            "last_inbound_at": self.last_inbound_at,
+            "last_outbound_at": self.last_outbound_at,
+            "reconnect_count": self.reconnect_count,
+            "last_reconnect_at": self.last_reconnect_at,
+            "dropped_duplicate": self.dropped_duplicate,
+            "dropped_stale": self.dropped_stale,
+        }
 
     @property
     def channel_id(self) -> str:
@@ -389,10 +474,35 @@ class BaseChannel(ABC):
         """
         return self._constraints
 
+    def should_show_thinking(self) -> bool:
+        """Return the effective thinking visibility for the current dispatch."""
+        receipt = _inbound_receipt.get()
+        return self._constraints.show_thinking and not getattr(receipt, "suppress_thinking", False)
+
     @property
     def group_context_manager(self) -> GroupContextManager:
         """Expose group policy state for adapter capability-change hooks."""
         return self._group_context
+
+    @property
+    def plugin_group_settings(self) -> dict[str, bool]:
+        """Return persisted switches contributed by inbound policy plugins."""
+        return self._plugin_group_settings.copy()
+
+    @property
+    def inbound_admission_enabled(self) -> bool:
+        """Whether the manager has installed a pre-agent admission handler."""
+        return self._inbound_admission_enabled
+
+    def _set_inbound_admission_enabled(self, enabled: bool) -> None:
+        self._inbound_admission_enabled = enabled
+
+    def on_inbound_claimed(self, message: InboundMessage) -> None:
+        """Release transport intake after a policy plugin owns this input.
+
+        Durable adapters may acknowledge passive input here. Delayed agent
+        dispatch still uses the normal preparation and completion lifecycle.
+        """
 
     # =========================================================================
     # Lifecycle
@@ -461,17 +571,32 @@ class BaseChannel(ABC):
         (``subject.subject_id`` + ``subject.metadata``).
         """
         await self._acquire_rate_slot()
+        receipt = _inbound_receipt.get()
+        if receipt is not None:
+            receipt.attempted = True
         await self._send_text(subject, text)
+        if receipt is not None:
+            receipt.delivered = True
 
     async def reply_content(self, subject: ChannelSubject, parts: list[ContentPart]) -> None:
         """Reply with rich content (text + media)."""
         await self._acquire_rate_slot()
+        receipt = _inbound_receipt.get()
+        if receipt is not None:
+            receipt.attempted = True
         await self._send_content(subject, parts)
+        if receipt is not None:
+            receipt.delivered = True
 
     async def reply_media(self, subject: ChannelSubject, media: ContentPart) -> None:
         """Reply with a single media item."""
         await self._acquire_rate_slot()
+        receipt = _inbound_receipt.get()
+        if receipt is not None:
+            receipt.attempted = True
         await self._send_media(subject, media)
+        if receipt is not None:
+            receipt.delivered = True
 
     # ------- Push (bot-initiated) -------------------------------------------
 
@@ -584,6 +709,31 @@ class BaseChannel(ABC):
     # Media — fetch (inbound) / load (outbound)
     # =========================================================================
 
+    @staticmethod
+    async def _read_verified_response(resp: Any, *, url: str) -> bytes:
+        """Read an HTTP response body and reject empty or truncated payloads."""
+        data: bytes = await resp.read()
+        if not data:
+            raise aiohttp.ClientPayloadError(f"Empty media response: {url[:100]}")
+        headers = getattr(resp, "headers", None)
+        has_content_encoding = bool(
+            headers is not None
+            and hasattr(headers, "items")
+            and any(str(key).lower() == "content-encoding" and str(val).strip() for key, val in headers.items())
+        )
+        expected = getattr(resp, "content_length", None)
+        if (
+            not has_content_encoding
+            and isinstance(expected, int)
+            and not isinstance(expected, bool)
+            and expected >= 0
+            and len(data) != expected
+        ):
+            raise aiohttp.ClientPayloadError(
+                f"Truncated media response: received {len(data)} of {expected} bytes for {url[:100]}"
+            )
+        return data
+
     async def fetch_remote_media(self, url: str) -> tuple[bytes, str]:
         """Download a remote URL and return ``(bytes, content_type)``.
 
@@ -596,7 +746,7 @@ class BaseChannel(ABC):
         async with http.get(url) as resp:
             resp.raise_for_status()
             content_type = resp.content_type or _guess_content_type(url)
-            data = await resp.read()
+            data = await self._read_verified_response(resp, url=url)
             return data, content_type
 
     async def load_media_bytes(self, part: ContentPart) -> tuple[bytes, str]:
@@ -698,6 +848,16 @@ class BaseChannel(ABC):
 
         try:
             data, mime = await self.fetch_remote_media(url)
+            norm_mime = mime.split(";", 1)[0].strip().lower()
+            if isinstance(part, ImageContent) and norm_mime in _ERROR_PAGE_MIME_TYPES:
+                raise aiohttp.ClientPayloadError(f"Unexpected non-image content_type {norm_mime!r} for {url[:100]}")
+        except Exception:  # pylint: disable=broad-except
+            # Drop broken or auth-gated URLs so downstream LLM assembly never forwards them raw.
+            logger.warning("Failed to fetch inbound media; dropping broken URL: url=%s", url[:100], exc_info=True)
+            part.url = ""
+            return
+
+        try:
             # Image downloaders may identify the actual format from file bytes.
             # Resolve the storage extension only after applying that information.
             if isinstance(part, ImageContent) and mime.startswith("image/"):
@@ -845,11 +1005,30 @@ class BaseChannel(ABC):
         5. Finalize the group-context lifecycle after a successful reply
         """
         prepared = await self._prepare_inbound(raw_payload)
-        if prepared is None:
-            return
-        message, subject = prepared
-        processing_succeeded = await self._process_inbound(message, subject)
-        self._finalize_inbound(message, processing_succeeded=processing_succeeded)
+        if prepared is not None:
+            message, subject = prepared
+            processing_succeeded = await self._process_inbound(message, subject)
+            if processing_succeeded:
+                tail = self._finish_outbound_text_filter(clean=True)
+                if tail and tail.strip():
+                    # The callback has already filtered this tail. Do not feed
+                    # it back into the filter and buffer the same text again.
+                    await self.reply_text(subject, tail)
+            self._finalize_inbound(message, processing_succeeded=processing_succeeded)
+
+    async def dispatch_inbound(
+        self, raw_payload: object, *, force_activation: bool = False, receipt: InboundReceipt | None = None
+    ) -> InboundReceipt:
+        """Deliver admitted input through the adapter's native inbound strategy."""
+        receipt = receipt if receipt is not None else InboundReceipt()
+        token = _inbound_receipt.set(receipt)
+        activation_token = _inbound_activation.set(force_activation)
+        try:
+            await self.handle_inbound(raw_payload)
+            return receipt
+        finally:
+            _inbound_activation.reset(activation_token)
+            _inbound_receipt.reset(token)
 
     async def _preprocess_inbound(self, message: InboundMessage) -> None:
         """Normalize platform-specific content before shared policy runs.
@@ -860,13 +1039,34 @@ class BaseChannel(ABC):
         :meth:`handle_inbound` template.
         """
 
+    @staticmethod
+    def _accept_filtered_inbound(message: InboundMessage) -> bool:
+        receipt = current_inbound_receipt()
+        if receipt is None or receipt.input_filter is None:
+            return True
+        try:
+            return receipt.input_filter(message) is True
+        except Exception:
+            logger.warning("Inbound filter failed; message skipped")
+            return False
+
     async def _prepare_inbound(
         self,
         raw_payload: object,
+        *,
+        force_activation: bool = False,
     ) -> tuple[InboundMessage, ChannelSubject] | None:
         """Prepare one message for any channel-specific output strategy."""
+        force_activation = force_activation or _inbound_activation.get()
         message = self.parse_inbound(raw_payload)
         await self._preprocess_inbound(message)
+        if not self._group_context.accepts(message):
+            return None
+
+        if force_activation:
+            policy = self._group_context.policy_for(message)
+            if not policy.enabled or policy.visibility != "all":
+                return None
 
         # GroupContextManager owns short-lived passive chatter and activation
         # policy.  A non-triggering group message is intentionally observed but
@@ -878,10 +1078,12 @@ class BaseChannel(ABC):
         if self._media_backend and self._group_context.should_persist_media(message):
             await self._persist_media(message)
 
-        prepared = self._group_context.prepare(message)
+        prepared = self._group_context.prepare(message, force_activation=force_activation)
         if prepared is None:
             return None
         message = prepared
+        if not self._accept_filtered_inbound(message):
+            return None
 
         # Look up or create subject
         subject_id = message.channel_subject.subject_id if message.channel_subject else ""
@@ -909,6 +1111,7 @@ class BaseChannel(ABC):
         delta_buffer: list[str] = []
         # Thinking accumulation buffer (separate from content)
         thinking_buffer: list[str] = []
+        show_thinking = self.should_show_thinking()
 
         # --- Set up platform constraint helpers ---
         timeout_guard: ReplyTimeoutGuard | None = None
@@ -953,10 +1156,11 @@ class BaseChannel(ABC):
                             delta_buffer.append(part.text)
                 elif event.type == MessageEventType.THINKING:
                     # Complete thinking block — format and send if show_thinking
-                    await self._on_thinking(subject, event)
+                    if show_thinking:
+                        await self._on_thinking(subject, event)
                 elif event.type == MessageEventType.THINKING_DELTA:
                     # Streaming thinking fragment — accumulate separately
-                    if self._constraints.show_thinking:
+                    if show_thinking:
                         for part in event.content:
                             if isinstance(part, TextContent) and part.text:
                                 thinking_buffer.append(part.text)
@@ -1041,6 +1245,71 @@ class BaseChannel(ABC):
                 await close_event_stream(events)
         return processing_succeeded
 
+    @staticmethod
+    def _mark_receipt_attempted() -> None:
+        receipt = _inbound_receipt.get()
+        if receipt is not None:
+            receipt.attempted = True
+
+    @staticmethod
+    def _mark_receipt_delivered() -> None:
+        receipt = _inbound_receipt.get()
+        if receipt is not None:
+            receipt.delivered = True
+
+    @staticmethod
+    def _has_outbound_text_filter() -> bool:
+        receipt = _inbound_receipt.get()
+        return receipt is not None and (receipt.text_filter is not None or receipt.text_filter_finish is not None)
+
+    @staticmethod
+    def _suppress_outbound_text_filter_finish() -> None:
+        receipt = _inbound_receipt.get()
+        if receipt is not None:
+            receipt._text_filter_finished = True
+
+    def _filter_outbound_text(self, text: str, *, clean: bool = True) -> str | None:
+        """Apply optional cleaning and per-dispatch text filtering (fail-closed).
+
+        Returns ``None`` when ``text_filter`` raises or returns a non-``str``
+        value so callers can suppress raw output instead of leaking it.
+        """
+        if clean:
+            text = self._clean_output(text)
+        if not text:
+            return ""
+        receipt = _inbound_receipt.get()
+        text_filter = getattr(receipt, "text_filter", None)
+        if text_filter is None:
+            return text
+        try:
+            filtered = text_filter(text)
+            if not isinstance(filtered, str):
+                raise TypeError("inbound text filter must return str")
+        except Exception:  # pylint: disable=broad-except
+            logger.warning("inbound text filter failed; reply suppressed")
+            return None
+        return filtered
+
+    def _finish_outbound_text_filter(self, *, clean: bool = True) -> str | None:
+        """Run ``InboundReceipt.text_filter_finish`` at most once per dispatch.
+
+        Returns ``""`` when no callback is configured or it was already
+        consumed, or ``None`` when the callback raises or returns a non-``str``.
+        """
+        receipt = _inbound_receipt.get()
+        if receipt is None or receipt.text_filter_finish is None or receipt._text_filter_finished:
+            return ""
+        receipt._text_filter_finished = True
+        try:
+            tail = receipt.text_filter_finish()
+            if not isinstance(tail, str):
+                raise TypeError("inbound text filter finish must return str")
+        except Exception:  # pylint: disable=broad-except
+            logger.warning("inbound text filter finish failed; reply suppressed")
+            return None
+        return self._clean_output(tail) if clean else tail
+
     async def _rate_limited_send(self, subject: ChannelSubject, text: str) -> None:
         """Clean output and dispatch via :meth:`reply_text`.
 
@@ -1049,10 +1318,10 @@ class BaseChannel(ABC):
         is applied first so empty results short-circuit before consuming a
         rate-limit slot.
         """
-        text = self._clean_output(text)
-        if not text:
+        filtered = self._filter_outbound_text(text, clean=True)
+        if not filtered or not filtered.strip():
             return
-        await self.reply_text(subject, text)
+        await self.reply_text(subject, filtered)
 
     def _clean_output(self, text: str) -> str:
         """Legacy fallback: strip/format <think> tags in raw model output.
@@ -1085,7 +1354,7 @@ class BaseChannel(ABC):
         if not text:
             return ""
 
-        if self._constraints.show_thinking:
+        if self.should_show_thinking():
             # Format thinking blocks with template prefix
             def _format_think(match: re.Match[str]) -> str:
                 content = match.group(1).strip()
@@ -1177,7 +1446,7 @@ class BaseChannel(ABC):
 
         Only sends if show_thinking=True. Formats with thinking_template.
         """
-        if not self._constraints.show_thinking:
+        if not self.should_show_thinking():
             return
         for part in event.content:
             if isinstance(part, TextContent) and part.text:
@@ -1224,10 +1493,14 @@ class BaseChannel(ABC):
     def should_batch_inbound(self, message: InboundMessage) -> bool:
         """Return whether manager-level batching may merge this message.
 
-        Group-context-enabled messages must retain individual sender labels and
-        ordering, so they are processed one event at a time.
+        Group-context messages retain individual sender labels. Protected
+        commands must not absorb other senders' messages as arguments.
         """
-        return not self._group_context.handles(message)
+        return not (
+            self._group_context.handles(message)
+            or self._group_context.protects_command(message)
+            or self._group_context.protects_tools(message)
+        )
 
     def merge_inbound(self, messages: list[InboundMessage]) -> InboundMessage:
         """Merge multiple inbound messages into one (for batching).
