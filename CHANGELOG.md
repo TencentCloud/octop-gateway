@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-03
+
+### 修复
+
+- 修复多个飞书通道并发运行时共享 lark-oapi 事件循环，导致 WebSocket 接收循环报 `attached to a different loop` 退出的问题。
+- 入站媒体下载增加响应完整性校验，拒绝空响应体与长度不符的截断内容；下载失败或返回错误页时清空原始 URL，避免把失效链接透传给下游模型。
+- QQ 媒体下载改用校验后的读取流程，识别错误页 MIME 类型，访问令牌失效时自动刷新并重试，瞬时网络错误最多重试两次。
+
 ## [1.0.5] - 2026-11-26
 
 ### 新增
