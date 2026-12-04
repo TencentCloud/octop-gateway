@@ -10,15 +10,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import ipaddress
 import json
 import logging
 import re
+import socket
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Self
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlparse
 
 import aiohttp
 from aiohttp import http_exceptions as aiohttp_http_exceptions
@@ -93,18 +95,6 @@ INTENT_AT_MESSAGES = 1 << 30  # Public guild @bot messages
 
 _DEFAULT_INTENTS = INTENT_AT_MESSAGES | INTENT_GUILD_MEMBERS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C
 
-# ---------------------------------------------------------------------------
-# Media tag regex for QQ rich messages
-# ---------------------------------------------------------------------------
-
-_MEDIA_TAG_RE = re.compile(
-    r"<qq(?:img|video|audio|file)\s+[^>]*?(?:src|url)\s*=\s*[\"']([^\"']+)[\"'][^>]*?>",
-    re.IGNORECASE,
-)
-_IMG_TAG_RE = re.compile(r"<qqimg\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
-_VIDEO_TAG_RE = re.compile(r"<qqvideo\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
-_AUDIO_TAG_RE = re.compile(r"<qqaudio\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
-_FILE_TAG_RE = re.compile(r"<qqfile\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
 # Detect QQ @ markers before removing mentions confirmed to target this bot.
 _AT_MENTION_RE = re.compile(r"<@!?[^>]+>", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(
@@ -162,11 +152,118 @@ _C2C_STREAM_HOLD = "\n"
 _API_BASE = "https://api.sgroup.qq.com"
 _SANDBOX_API_BASE = "https://sandbox.api.sgroup.qq.com"
 _GATEWAY_PATH = "/gateway/bot"
+# Same suffix rules as dsh-im image downloads. Media fetches never send the bot token.
+_QQ_IMAGE_HOST_SUFFIXES = (
+    ".myqcloud.com",
+    ".qpic.cn",
+    ".qq.com",
+    ".qq.com.cn",
+    ".tencentcos.com",
+    ".ugcimg.cn",
+)
+_BLOCKED_MEDIA_HOSTS = frozenset(
+    {
+        "localhost",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.tencentyun.com",
+        "host.docker.internal",
+        "gateway.docker.internal",
+    }
+)
+_BLOCKED_MEDIA_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan")
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_MEDIA_REDIRECTS = 5
 
 # Deduplication window size
 _DEDUP_MAX_SIZE = 1000
 _MEDIA_FETCH_MAX_ATTEMPTS = 2
 _MEDIA_FETCH_RETRY_DELAY_S = 0.3
+
+
+def _url_hostname(url: str) -> str:
+    """Return the lowercase hostname without brackets or a trailing dot."""
+    return (urlparse(url).hostname or "").lower().rstrip(".")
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard or shorthand numeric IP literals without DNS lookups."""
+    cleaned = host.partition("%")[0]
+    if not cleaned:
+        return None
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(cleaned))
+    except (OSError, ValueError):
+        return None
+
+
+def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True when *addr* is loopback, private, link-local, shared, or reserved."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return not addr.ipv4_mapped.is_global
+    return not addr.is_global
+
+
+def _validate_media_url(url: str) -> tuple[str, int]:
+    """Validate scheme, userinfo, and host for remote media fetches."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported QQ media URL scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("QQ media URL must not contain userinfo credentials")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("Invalid port in QQ media URL") from exc
+    host = _url_hostname(url)
+    if not host:
+        raise ValueError("QQ media URL is missing a hostname")
+    if host in _BLOCKED_MEDIA_HOSTS or host.endswith(_BLOCKED_MEDIA_HOST_SUFFIXES):
+        raise ValueError(f"Blocked private or local media host: {host!r}")
+    literal_ip = _parse_ip_literal(host)
+    if literal_ip is not None and _is_non_public_ip(literal_ip):
+        raise ValueError(f"Blocked non-public media IP address: {host!r}")
+    return host, port
+
+
+async def _ensure_safe_media_url(url: str, *, resolve_dns: bool) -> None:
+    """Reject unsafe schemes, local hostnames, and non-public IP targets."""
+    host, port = _validate_media_url(url)
+    if not resolve_dns or _parse_ip_literal(host) is not None:
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise aiohttp.ClientConnectionError(f"Cannot resolve media host {host!r}") from exc
+    if not infos:
+        raise aiohttp.ClientConnectionError(f"Cannot resolve media host {host!r}")
+    for info in infos:
+        ip_raw = info[4][0]
+        if isinstance(ip_raw, str):
+            resolved_ip = _parse_ip_literal(ip_raw)
+            if resolved_ip is not None and _is_non_public_ip(resolved_ip):
+                raise ValueError(f"Media host {host!r} resolved to non-public IP {ip_raw!r}")
+
+
+def _is_qq_image_host(host: str) -> bool:
+    """Return whether *host* matches a dsh-im QQ image CDN suffix."""
+    return any(host == suffix[1:] or host.endswith(suffix) for suffix in _QQ_IMAGE_HOST_SUFFIXES)
+
+
+def _require_qq_image_url(url: str) -> None:
+    """Reject image downloads that are not HTTPS on a QQ-hosted CDN."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError("QQ image download URL must use HTTPS")
+    host = _url_hostname(url)
+    if not _is_qq_image_host(host):
+        raise ValueError(f"QQ image download URL is not hosted by QQ: {host!r}")
+
 
 # ---------------------------------------------------------------------------
 # Module-level msg_seq counter (per msg_id)
@@ -1015,7 +1112,7 @@ class QQChannel(BaseChannel):
                 return file_info
 
         # Priority 3: URL was given but pull-through failed and we have no bytes
-        # yet — download via fetch_remote_media (with auth) and retry as base64.
+        # yet — download via fetch_remote_media and retry as base64.
         if url and not data:
             try:
                 fetched, _ = await self.fetch_remote_media(url)
@@ -1031,29 +1128,50 @@ class QQChannel(BaseChannel):
         return None
 
     async def fetch_remote_media(self, url: str) -> tuple[bytes, str]:
-        """Download with QQ OAuth ('QQBot {access_token}') header and integrity checks."""
+        """Download remote media without the QQ bot token.
+
+        Image URLs follow the dsh-im rule: HTTPS on a QQ CDN suffix, and redirects
+        are rejected. Other media keeps the SSRF checks and may follow redirects,
+        still without an ``Authorization`` header.
+        """
         http = await self._ensure_http()
-        refreshed_token = False
+        resolve_dns = isinstance(http, aiohttp.ClientSession)
+        image_download = self._is_image_url(url)
         attempt = 0
         while True:
-            token = await self._ensure_access_token()
-            headers = {"Authorization": f"QQBot {token}"}
+            current_url = url.strip()
             try:
-                async with http.get(url, headers=headers) as resp:
-                    if getattr(resp, "status", None) == 401 and not refreshed_token:
-                        refreshed_token = True
-                        self._invalidate_access_token()
-                        continue
-                    resp.raise_for_status()
-                    raw_ct = getattr(resp, "content_type", None)
-                    content_type = raw_ct if isinstance(raw_ct, str) and raw_ct else "application/octet-stream"
-                    norm_mime = content_type.split(";", 1)[0].strip().lower()
-                    if self._is_image_url(url) and norm_mime in _ERROR_PAGE_MIME_TYPES:
-                        raise aiohttp.ClientPayloadError(
-                            f"Unexpected non-image content_type {norm_mime!r} for {url[:100]}"
-                        )
-                    data = await self._read_verified_response(resp, url=url)
-                    return data, content_type
+                for _hop in range(_MAX_MEDIA_REDIRECTS + 1):
+                    await _ensure_safe_media_url(current_url, resolve_dns=resolve_dns)
+                    if image_download:
+                        _require_qq_image_url(current_url)
+                    async with http.get(current_url, headers={}, allow_redirects=False) as resp:
+                        status = getattr(resp, "status", None)
+                        if status in _REDIRECT_STATUSES:
+                            if image_download:
+                                raise ValueError(f"QQ image download redirect was blocked for {current_url[:100]}")
+                            resp_headers = getattr(resp, "headers", None) or {}
+                            location = resp_headers.get("Location") or resp_headers.get("location")
+                            if not isinstance(location, str) or not location.strip():
+                                raise aiohttp.ClientPayloadError(
+                                    f"Redirect response missing Location header for {current_url[:100]}"
+                                )
+                            current_url = urljoin(current_url, location.strip())
+                            continue
+                        resp.raise_for_status()
+                        raw_ct = getattr(resp, "content_type", None)
+                        content_type = raw_ct if isinstance(raw_ct, str) and raw_ct else "application/octet-stream"
+                        norm_mime = content_type.split(";", 1)[0].strip().lower()
+                        if (
+                            self._is_image_url(url) or self._is_image_url(current_url)
+                        ) and norm_mime in _ERROR_PAGE_MIME_TYPES:
+                            raise aiohttp.ClientPayloadError(
+                                f"Unexpected non-image content_type {norm_mime!r} for {current_url[:100]}"
+                            )
+                        data = await self._read_verified_response(resp, url=current_url)
+                        return data, content_type
+                else:
+                    raise ValueError(f"Too many redirects fetching media: {url[:100]}")
             except (
                 aiohttp.ClientPayloadError,
                 aiohttp.ClientConnectionError,
@@ -1817,27 +1935,19 @@ class QQChannel(BaseChannel):
     # =========================================================================
 
     def _parse_content(self, data: dict[str, object]) -> list[ContentPart]:
-        """Parse message content from QQ event data into ContentPart list."""
+        """Parse message content from QQ event data into ContentPart list.
+
+        Inbound attachments are read exclusively from structured ``attachments``
+        arrays provided by the QQ gateway. Raw chat text in ``content`` is never
+        interpreted as inline media markup so untrusted senders cannot trigger
+        arbitrary outbound media fetches.
+        """
         parts: list[ContentPart] = []
         raw_content = str(data.get("content") or "")
         text_parts: list[str] = []
 
-        # Extract inline media tags
-        for match in _IMG_TAG_RE.finditer(raw_content):
-            parts.append(ImageContent(url=match.group(1)))
-
-        for match in _VIDEO_TAG_RE.finditer(raw_content):
-            parts.append(VideoContent(url=match.group(1)))
-
-        for match in _AUDIO_TAG_RE.finditer(raw_content):
-            parts.append(AudioContent(url=match.group(1)))
-
-        for match in _FILE_TAG_RE.finditer(raw_content):
-            parts.append(FileContent(url=match.group(1)))
-
-        # Strip media tags and @bot mentions to get clean text
-        clean_text = _MEDIA_TAG_RE.sub("", raw_content)
-        clean_text = self._strip_bot_mention(clean_text, data)
+        # Strip @bot mentions from user text
+        clean_text = self._strip_bot_mention(raw_content, data)
 
         quoted = self._find_quoted_element(data)
         if quoted is not None:
@@ -1886,13 +1996,21 @@ class QQChannel(BaseChannel):
             # Ensure URL has protocol scheme
             if att_url.startswith("//"):
                 att_url = f"https:{att_url}"
-            elif not att_url.startswith("http"):
+            elif "://" not in att_url and not att_url.startswith(("http:", "https:")):
                 att_url = f"https://{att_url}"
+            filename = str(att.get("filename") or att.get("file_name") or att.get("name") or "")
+            image_attachment = content_type.startswith("image/") or self._is_image_url(att_url, filename)
+            try:
+                _validate_media_url(att_url)
+                if image_attachment:
+                    _require_qq_image_url(att_url)
+            except ValueError:
+                logger.warning("Skipping unsafe QQ attachment URL: %s", att_url[:100])
+                continue
             if att_url in existing_urls:
                 continue
             mime_type = "audio/wav" if is_voice and wav_url else content_type if "/" in content_type else None
-            filename = str(att.get("filename") or att.get("file_name") or att.get("name") or "")
-            if content_type.startswith("image/") or self._is_image_url(att_url, filename):
+            if image_attachment:
                 parts.append(ImageContent(url=att_url, mime_type=mime_type))
             elif content_type.startswith("video/"):
                 parts.append(VideoContent(url=att_url, mime_type=mime_type))
