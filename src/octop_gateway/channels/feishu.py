@@ -212,6 +212,11 @@ def _normalize_feishu_markdown(text: str) -> str:
     return "\n".join(lines).strip()
 
 
+def _feishu_preview(text: str, *, limit: int = 50) -> str:
+    """One-line chat-list preview. A status sentence is not a preview."""
+    return " ".join(text.split())[:limit]
+
+
 def _build_stream_card(body_text: str, *, status_text: str = "") -> dict[str, Any]:
     """Build an updatable Feishu card for streaming replies and tool progress.
 
@@ -242,11 +247,8 @@ def _build_stream_card(body_text: str, *, status_text: str = "") -> dict[str, An
 
 
 def _cardkit_text(text: str, *, limit: int = 100000) -> str:
-    """CardKit element content must be 1..100000 characters."""
-    cleaned = text.strip()
-    if not cleaned:
-        return "生成中…"
-    return cleaned[:limit]
+    """Trim CardKit element content. Empty stays empty so callers can skip the update."""
+    return text.strip()[:limit]
 
 
 def _cardkit_display_content(answer: str, status: str = "") -> str:
@@ -269,7 +271,6 @@ def _build_cardkit_stream_card(body_text: str, *, status_text: str = "") -> dict
         "config": {
             "update_multi": True,
             "streaming_mode": True,
-            "summary": {"content": "生成中"},
             "streaming_config": _CARDKIT_STREAM_CONFIG,
         },
         "body": {
@@ -389,7 +390,9 @@ class FeishuChannel(BaseChannel):
         # restarts when Octop (or OCTOP_FEISHU_DEDUP_DB) supplies a path.
         dedup_path = resolve_dedup_db_path(config.dedup_db_path)
         self._dedup_store = open_dedup_store(dedup_path) if dedup_path else None
-        self._typing_reactions: OrderedDict[str, concurrent.futures.Future[str | None] | str | None] = OrderedDict()
+        self._typing_reactions: OrderedDict[
+            str, concurrent.futures.Future[str | None] | asyncio.Future[str | None] | str | None
+        ] = OrderedDict()
         self._typing_reactions_lock = threading.Lock()
         self._active_stream_cards: dict[str, _ActiveFeishuStream] = {}
 
@@ -1356,7 +1359,7 @@ class FeishuChannel(BaseChannel):
             answer = state.desired_answer
             status = state.desired_status
             display_content = _cardkit_display_content(answer, status)
-            if display_content != state.pushed_answer:
+            if display_content and display_content != state.pushed_answer:
                 if not await self._put_cardkit_element(state, _CARDKIT_ANSWER_ID, display_content):
                     return
                 state.pushed_answer = display_content
@@ -1376,12 +1379,16 @@ class FeishuChannel(BaseChannel):
             await pump
         if state.dirty:
             await self._run_cardkit_pump(state)
+        preview = _feishu_preview(state.desired_answer)
+        config: dict[str, Any] = {"streaming_mode": False}
+        if preview:
+            config["summary"] = {"content": preview}
         state.sequence += 1
         await self._cardkit_request(
             "patch",
             f"/cardkit/v1/cards/{quote(state.card_id, safe='')}/settings",
             {
-                "settings": json.dumps({"config": {"streaming_mode": False}}, ensure_ascii=False),
+                "settings": json.dumps({"config": config}, ensure_ascii=False),
                 "sequence": state.sequence,
             },
         )
@@ -1416,6 +1423,7 @@ class FeishuChannel(BaseChannel):
         """Stream replies in place via Feishu interactive cards and clear Typing reaction on exit."""
         meta = message.metadata or {}
         inbound_msg_id = str(meta.get("message_id") or "")
+        self._ensure_typing_reaction(inbound_msg_id)
         use_card_stream = (self._config.streaming_mode or "").strip().lower() == "card" and bool(
             self._tenant_token or (self._config.app_id and self._config.app_secret)
         )
@@ -1483,8 +1491,8 @@ class FeishuChannel(BaseChannel):
             if not card_supported or state.shutdown:
                 return False
             if state.card_id:
-                state.desired_answer = _cardkit_text(_normalize_feishu_markdown(body_text) if body_text else "")
-                state.desired_status = _cardkit_text(status_text, limit=200)
+                state.desired_answer = _normalize_feishu_markdown(body_text) if body_text else ""
+                state.desired_status = status_text.strip()[:200]
                 state.body_text = body_text
                 self._kick_cardkit_pump(state)
                 return True
@@ -1899,6 +1907,16 @@ class FeishuChannel(BaseChannel):
     # Reactions (typing acknowledgement)
     # =========================================================================
 
+    def _ensure_typing_reaction(self, message_id: str) -> None:
+        """Add the Typing reaction on the running loop when the socket thread did not."""
+        if not message_id or message_id.startswith("card:"):
+            return
+        with self._typing_reactions_lock:
+            if message_id in self._typing_reactions:
+                return
+            task = asyncio.create_task(self._add_reaction(message_id, "Typing"), name="feishu-typing-reaction")
+            self._typing_reactions[message_id] = task
+
     def _add_reaction_async(self, message_id: str, emoji_type: str = "Typing") -> None:
         """Add emoji reaction to a message (fire-and-forget from lark-oapi thread).
 
@@ -1941,9 +1959,9 @@ class FeishuChannel(BaseChannel):
                     logger.debug("Feishu reaction added: %s on %s", emoji_type, message_id[:16])
                     return reaction_id
                 body = await resp.text()
-                logger.debug("Feishu reaction failed: %d %s", resp.status, body[:100])
+                logger.warning("Feishu typing reaction failed: %d %s", resp.status, body[:160])
         except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, RuntimeError):
-            logger.debug("Feishu _add_reaction error for %s", message_id[:16], exc_info=True)
+            logger.warning("Feishu typing reaction error for %s", message_id[:16], exc_info=True)
         return None
 
     async def _clear_typing_reaction(self, message_id: str) -> None:
@@ -1957,6 +1975,12 @@ class FeishuChannel(BaseChannel):
         reaction_id: str | None = None
         if isinstance(entry, str):
             reaction_id = entry
+        elif isinstance(entry, asyncio.Future):
+            try:
+                result = await asyncio.wait_for(entry, timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError, Exception):  # pylint: disable=broad-except
+                result = None
+            reaction_id = result if isinstance(result, str) else None
         elif isinstance(entry, concurrent.futures.Future):
             try:
                 reaction_id = await asyncio.wait_for(asyncio.wrap_future(entry), timeout=2.0)

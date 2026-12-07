@@ -450,7 +450,7 @@ While the processor is still working, `BaseChannel.handle_inbound` runs a `Typin
 | telegram | `sendChatAction(typing)` | ✅ | 4.0 s (when `show_typing=True`) |
 | qq       | none | ❌ no-op | 0 (disabled) |
 | dingtalk | none | ❌ no-op | 0 |
-| feishu   | none (emoji ack only) | ❌ no-op | 0 |
+| feishu   | Typing emoji on the user message. The reply card opens with the first visible text | ❌ no-op | 0 |
 | wecom    | "thinking bubble" via stream replies | ❌ no-op (covered by the stream override) | 0 |
 | yuanbao  | none | ❌ no-op | 0 |
 | mqtt / xiaoyi | none | ❌ no-op | 0 |
