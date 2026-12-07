@@ -1109,3 +1109,136 @@ async def test_feishu_card_click_in_topic_replies_to_card_message_not_synthetic_
     channel._reply_message = _fake_reply  # type: ignore[method-assign]
     await channel._send_text(inbound.channel_subject, "resumed answer")
     assert reply_calls == ["om_card_real"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_streaming_card_updates_in_place_and_clears_typing_reaction() -> None:
+    """Feishu streams tool progress + deltas via one interactive card and removes Typing on exit."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.tool_start("bash", tool_hint_text="🔧 正在执行命令")
+        yield MessageEvent.delta("第一段内容\n\n")
+        await asyncio.sleep(0.12)
+        yield MessageEvent.delta("第二段内容")
+        yield MessageEvent.completed()
+
+    cfg = FeishuConfig(
+        app_id=_FEISHU_APP_ID,
+        app_secret=_FEISHU_APP_SECRET,
+        streaming_mode="card",
+        stream_update_interval=0.1,
+    )
+    channel = FeishuChannel(processor=_processor, config=cfg)
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
+
+    posts: list[tuple[str, dict[str, object]]] = []
+    patches: list[tuple[str, dict[str, object]]] = []
+    deletes: list[str] = []
+
+    class _Resp:
+        def __init__(self, status: int, body: dict[str, object]) -> None:
+            self.status = status
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def text(self) -> str:
+            return json.dumps(self._body)
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            posts.append((url, json))
+            if "/reactions" in url:
+                return _Resp(200, {"code": 0, "data": {"reaction_id": "react_typing_1"}})
+            return _Resp(200, {"code": 0, "data": {"message_id": "om_stream_card_1"}})
+
+        def patch(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            patches.append((url, json))
+            return _Resp(200, {"code": 0})
+
+        def delete(self, url: str, *, headers: dict[str, str] | None = None) -> _Resp:
+            del headers
+            deletes.append(url)
+            return _Resp(200, {"code": 0})
+
+    channel._http = _Http()  # type: ignore[assignment]
+    channel._typing_reactions["om_inbound_1"] = None
+    await channel._add_reaction("om_inbound_1", "Typing")
+
+    await channel.handle_inbound(
+        {
+            "message_id": "om_inbound_1",
+            "message_type": "text",
+            "content": '{"text":"检查状态"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_1", "sender_type": "user"},
+        }
+    )
+
+    msg_posts = [p for p in posts if "/im/v1/messages?" in p[0]]
+    assert len(msg_posts) == 1
+    assert msg_posts[0][1]["msg_type"] == "interactive"
+    first_card = json.loads(str(msg_posts[0][1]["content"]))
+    assert first_card["config"]["update_multi"] is True
+    assert "🔧 正在执行命令" in json.dumps(first_card, ensure_ascii=False)
+
+    assert len(patches) >= 2
+    assert all("/im/v1/messages/om_stream_card_1" in url for url, _ in patches)
+    final_card = json.loads(str(patches[-1][1]["content"]))
+    final_dump = json.dumps(final_card, ensure_ascii=False)
+    assert "第一段内容" in final_dump
+    assert "第二段内容" in final_dump
+    assert "🔧 正在执行命令" not in final_dump
+    assert any(url.endswith("/im/v1/messages/om_inbound_1/reactions/react_typing_1") for url in deletes)
+
+
+@pytest.mark.asyncio
+async def test_feishu_streaming_card_falls_back_to_post_when_card_create_fails() -> None:
+    """When interactive card creation is rejected, Feishu falls back to msg_type=post."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.delta("兜底正文内容")
+        yield MessageEvent.completed()
+
+    channel = FeishuChannel(processor=_processor, config=_make_config())
+    sent_types: list[str] = []
+
+    async def _fake_send(
+        *,
+        receive_id: str,
+        receive_id_type: str,
+        msg_type: str,
+        content: str,
+    ) -> dict[str, object]:
+        del receive_id, receive_id_type, content
+        sent_types.append(msg_type)
+        if msg_type == "interactive":
+            return {"code": 230099, "msg": "card disabled"}
+        return {"code": 0}
+
+    channel._send_message = _fake_send  # type: ignore[method-assign]
+    await channel.handle_inbound(
+        {
+            "message_id": "om_in_fallback",
+            "message_type": "text",
+            "content": '{"text":"hi"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_2", "sender_type": "user"},
+        }
+    )
+
+    assert sent_types == ["interactive", "post"]

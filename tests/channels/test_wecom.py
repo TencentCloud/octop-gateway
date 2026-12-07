@@ -17,6 +17,7 @@ import pytest
 
 from octop_gateway.channel import InboundReceipt
 from octop_gateway.channels.wecom import WeComChannel, WeComConfig
+from octop_gateway.constraints import ChannelConstraints
 from octop_gateway.models import (
     ChannelSubject,
     FileContent,
@@ -1064,3 +1065,66 @@ async def test_wecom_subscribes_to_sdk_card_event(monkeypatch: pytest.MonkeyPatc
     channel = WeComChannel(processor=_noop_processor, config=_make_config())
     await channel.start()
     assert "event.template_card_event" in subscribed
+
+
+@pytest.mark.asyncio
+async def test_proactive_post_approval_throttles_tool_hints_and_skips_tool_end() -> None:
+    """Post-approval turns without a callback frame coalesce rapid tool hints and drop TOOL_END."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.text("已批准。")
+        yield MessageEvent.tool_start("bash", tool_hint_text="🔧 调用 bash")
+        yield MessageEvent.tool_end("bash")
+        yield MessageEvent.tool_start("read_file", tool_hint_text="🔧 调用 read_file")
+        yield MessageEvent.tool_end("read_file")
+        yield MessageEvent.delta("最终检查结果。")
+        yield MessageEvent.completed()
+
+    constraints = ChannelConstraints(
+        reply_timeout=0,
+        send_rate_limit=None,
+        tool_hint_throttle=6.0,
+        show_tool_hints=True,
+    )
+    channel = WeComChannel(processor=_processor, config=_make_config(), constraints=constraints)
+    sent: list[tuple[str, dict[str, object]]] = []
+
+    class _Client:
+        async def send_message(self, chat_id: str, body: dict[str, object]) -> None:
+            sent.append((chat_id, body))
+
+    channel._ws_client = _Client()
+    await channel.handle_inbound(
+        {
+            "msgid": "card:pend1:approve",
+            "msgtype": "text",
+            "chattype": "single",
+            "from": {"userid": "zhangsan"},
+            "text": {"content": "/approve pend1"},
+            "_proactive_reply": True,
+        }
+    )
+
+    texts = [str((body.get("markdown") or {}).get("content") or "") for _, body in sent]  # type: ignore[union-attr]
+    assert texts == ["已批准。", "🔧 调用 bash", "最终检查结果。"]
+
+
+@pytest.mark.asyncio
+async def test_proactive_send_splits_oversized_markdown() -> None:
+    """Proactive send_message splits Markdown exceeding WeCom's 4096-byte payload limit."""
+    channel = WeComChannel(processor=_noop_processor, config=_make_config())
+    sent: list[str] = []
+
+    class _Client:
+        async def send_message(self, _chat_id: str, body: dict[str, object]) -> None:
+            md = body.get("markdown")
+            if isinstance(md, dict):
+                sent.append(str(md.get("content") or ""))
+
+    channel._ws_client = _Client()
+    huge = "```bash\n" + "\n".join(f"echo line_{i}_中文内容测试" for i in range(220)) + "\n```"
+    await channel._send_text(ChannelSubject(subject_id="zhangsan"), huge)
+
+    assert len(sent) >= 2
+    assert all(len(chunk.encode("utf-8")) <= 4096 for chunk in sent)
+    assert all(chunk.count("```") % 2 == 0 for chunk in sent)

@@ -253,6 +253,51 @@ def feishu_settled_card(title: str, body: str, label: str) -> dict[str, object]:
     }
 
 
+def dingtalk_card_params(prompt: ApprovalPrompt) -> dict[str, str]:
+    """DingTalk ``cardParamMap`` payload for a custom interactive approval template."""
+    actions: list[dict[str, object]] = []
+    for choice in prompt.choices[:6]:
+        actions.append(
+            {
+                "id": choice.choice_id[:64],
+                "label": choice.label[:40],
+                "style": choice.style,
+                "params": {
+                    "octop_approval_request_id": prompt.request_id,
+                    "octop_approval_choice_id": choice.choice_id,
+                    "octop_approval_settled": settled_label(choice.choice_id, choice.settled),
+                    "octop_approval_title": prompt.title[:100],
+                    "octop_approval_body": prompt.body[:500],
+                },
+            }
+        )
+    body = prompt.body[:4000] or prompt.title[:100]
+    return {
+        "title": prompt.title[:100],
+        "body": body,
+        "markdown": body,
+        "status": "pending",
+        "settled_text": "",
+        "request_id": prompt.request_id,
+        "actions_json": json.dumps(actions, ensure_ascii=False),
+    }
+
+
+def dingtalk_settled_card_params(title: str, body: str, label: str) -> dict[str, str]:
+    """DingTalk ``cardParamMap`` state after a button click settles the card."""
+    settled = settled_label("", label, limit=100)
+    clean_body = body[:4000].strip()
+    markdown = f"{clean_body}\n\n> {settled}" if clean_body else settled
+    return {
+        "title": (title or settled)[:100],
+        "body": clean_body,
+        "markdown": markdown,
+        "status": "settled",
+        "settled_text": settled,
+        "actions_json": "[]",
+    }
+
+
 def accept_click(
     settled: SettledRequests,
     request_id: str,

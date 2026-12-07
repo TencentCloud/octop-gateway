@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 飞书通道默认启用交互卡片原地流式更新（`PATCH /im/v1/messages/{message_id}`），在同一张卡片内合并展示工具执行状态与流式正文，并在回合结束时自动清除用户消息上的 `Typing` 表情回应；卡片能力不可用时自动回退至 `post` 富文本发送。
+- 钉钉通道支持官方 AI Markdown 流式卡片（`AIMarkdownCardInstance` / `PUT /v1.0/card/streaming`）原地流式输出与无权限自动回退，新增 `approval_card_template_id` 原生卡片按钮回调支持，并在 `sessionWebhook` 过期或失败时自动回退至单聊/群聊 OpenAPI。
+- 企业微信与 QQ 通道优化长任务与超长文本体验：企业微信主动推送路径合并工具进度提示并自动切分超 4KB Markdown；QQ 支持围栏感知的超长消息自动分片与群聊慢响应超时占位提示。
+
 ### 修复
 
 - 修复企业微信长连接模式在流式气泡已开启（或 `<think>` 剥离后留下纯空白分片）时调用不支持的 `stream_with_template_card` 导致原生审批卡片静默丢失的问题；改为先结束当前流式气泡再通过 `aibot_send_msg` 推送模板卡片，未开启流时直接在回调帧回复模板卡片并拆分多行标题描述。

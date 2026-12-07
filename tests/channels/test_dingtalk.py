@@ -512,6 +512,224 @@ class TestDingTalkChannelUnit:
             "text": {"content": text},
         }
 
+    @pytest.mark.asyncio
+    async def test_expired_session_webhook_falls_back_to_group_openapi(self) -> None:
+        class FakeResponse:
+            def __init__(self, body: dict[str, Any]) -> None:
+                self.status = 200
+                self._body = body
+
+            async def __aenter__(self) -> FakeResponse:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def json(self) -> dict[str, Any]:
+                return self._body
+
+        class FakeHttp:
+            closed = False
+
+            def __init__(self) -> None:
+                self.calls: list[tuple[str, dict[str, Any]]] = []
+
+            def post(self, url: str, **kwargs: Any) -> FakeResponse:
+                self.calls.append((url, kwargs.get("json") or {}))
+                return FakeResponse({"processQueryKey": "q-group-1"})
+
+        config = DingTalkConfig(app_key="test_key", app_secret="test_secret", robot_code="robot_001")
+        ch = DingTalkChannel(processor=_noop_processor, config=config)
+        ch._access_token = "access-token"
+        ch._token_expires_at = float("inf")
+        http = FakeHttp()
+        ch._http = http  # type: ignore[assignment]
+
+        subject = ChannelSubject(
+            subject_id="cid_group_expired",
+            chat_type="group",
+            metadata={
+                "conversation_type": "2",
+                "conversation_id": "cid_group_expired",
+                "webhook_url": "https://oapi.dingtalk.com/robot/sendBySession?session=stale",
+                "webhook_expires_at": 1.0,
+            },
+        )
+        await ch._send_text(subject, "群聊审批后回复")
+
+        assert len(http.calls) == 1
+        assert http.calls[0][0] == "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
+        assert http.calls[0][1]["openConversationId"] == "cid_group_expired"
+
+    @pytest.mark.asyncio
+    async def test_ai_streaming_card_lifecycle_and_fallback(self) -> None:
+        async def _processor(_msg: InboundMessage):
+            yield MessageEvent.tool_start("bash", tool_hint_text="🔧 执行命令")
+            yield MessageEvent.delta("流式结果 A\n\n")
+            await asyncio.sleep(0.12)
+            yield MessageEvent.delta("流式结果 B")
+            yield MessageEvent.completed()
+
+        class FakeResponse:
+            def __init__(self, status: int, body: dict[str, Any]) -> None:
+                self.status = status
+                self._body = body
+
+            async def __aenter__(self) -> FakeResponse:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def json(self) -> dict[str, Any]:
+                return self._body
+
+            async def text(self) -> str:
+                return json.dumps(self._body)
+
+        class FakeHttp:
+            closed = False
+
+            def __init__(self, *, allow_card: bool) -> None:
+                self.allow_card = allow_card
+                self.posts: list[tuple[str, dict[str, Any]]] = []
+                self.puts: list[tuple[str, dict[str, Any]]] = []
+
+            def post(self, url: str, **kwargs: Any) -> FakeResponse:
+                payload = kwargs.get("json") or {}
+                self.posts.append((url, payload))
+                if "/card/instances/createAndDeliver" in url:
+                    return FakeResponse(200 if self.allow_card else 403, {"success": self.allow_card})
+                return FakeResponse(200, {"errcode": 0})
+
+            def put(self, url: str, **kwargs: Any) -> FakeResponse:
+                payload = kwargs.get("json") or {}
+                self.puts.append((url, payload))
+                return FakeResponse(200, {"success": True})
+
+        cfg = DingTalkConfig(
+            app_key="k",
+            app_secret="s",
+            streaming_mode="card",
+            stream_update_interval=0.1,
+        )
+        ch = DingTalkChannel(processor=_processor, config=cfg)
+        ch._access_token = "tok"
+        ch._token_expires_at = float("inf")
+        http_ok = FakeHttp(allow_card=True)
+        ch._http = http_ok  # type: ignore[assignment]
+
+        inbound = {
+            "msgtype": "text",
+            "text": {"content": "hello"},
+            "sender_id": "staff_1",
+            "conversation_id": "conv_1",
+            "conversation_type": "1",
+            "msg_id": "m_stream_1",
+            "webhook_url": "https://example.test/webhook",
+        }
+        await ch.handle_inbound(inbound)
+
+        assert any("/v1.0/card/instances/createAndDeliver" in u for u, _ in http_ok.posts)
+        stream_puts = [p for u, p in http_ok.puts if "/v1.0/card/streaming" in u]
+        assert stream_puts
+        assert stream_puts[-1]["isFinalize"] is True
+        assert "流式结果 B" in stream_puts[-1]["content"]
+
+        # When tenant lacks Card.Instance.Write (403), channel falls back to session webhook.
+        ch2 = DingTalkChannel(processor=_processor, config=cfg)
+        ch2._access_token = "tok"
+        ch2._token_expires_at = float("inf")
+        http_denied = FakeHttp(allow_card=False)
+        ch2._http = http_denied  # type: ignore[assignment]
+        await ch2.handle_inbound({**inbound, "msg_id": "m_stream_2"})
+        assert ch2._ai_card_unavailable is True
+        webhook_posts = [p for u, p in http_denied.posts if u == "https://example.test/webhook"]
+        assert webhook_posts
+        assert "流式结果 B" in webhook_posts[-1]["markdown"]["text"]
+
+    @pytest.mark.asyncio
+    async def test_dingtalk_approval_card_and_stream_callback(self) -> None:
+        from octop_gateway.approval import ApprovalChoice, ApprovalPrompt
+        from octop_gateway.channels.dingtalk import _DingTalkCardCallbackHandler
+
+        cfg = DingTalkConfig(
+            app_key="k",
+            app_secret="s",
+            approval_card_template_id="tpl-approval-001.schema",
+        )
+        ch = DingTalkChannel(processor=_noop_processor, config=cfg)
+        ch._running = True
+        ch._access_token = "tok"
+        ch._token_expires_at = float("inf")
+        queued: list[dict[str, Any]] = []
+        ch.set_enqueue_callback(queued.append)
+
+        delivered_cards: list[dict[str, Any]] = []
+
+        class FakeResponse:
+            status = 200
+
+            async def __aenter__(self) -> FakeResponse:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+            async def text(self) -> str:
+                return "{}"
+
+        class FakeHttp:
+            closed = False
+
+            def post(self, _url: str, **kwargs: Any) -> FakeResponse:
+                delivered_cards.append(kwargs.get("json") or {})
+                return FakeResponse()
+
+        ch._http = FakeHttp()  # type: ignore[assignment]
+        subject = ChannelSubject(
+            subject_id="cid_grp_1",
+            chat_type="group",
+            metadata={"conversation_type": "2", "conversation_id": "cid_grp_1", "sender_id": "staff_1"},
+        )
+        prompt = ApprovalPrompt(
+            "pend-dt-1",
+            "approval",
+            "需要确认操作",
+            "rm -rf build",
+            (ApprovalChoice("approve", "批准", "primary"),),
+        )
+        await ch.request_approval(subject, prompt)
+        assert len(delivered_cards) == 1
+        param_map = delivered_cards[0]["cardData"]["cardParamMap"]
+        actions = json.loads(param_map["actions_json"])
+        click_params = {
+            **actions[0]["params"],
+            "octop_conversation_type": param_map["octop_conversation_type"],
+            "octop_conversation_id": param_map["octop_conversation_id"],
+            "octop_sender_id": param_map["octop_sender_id"],
+        }
+
+        import dingtalk_stream
+
+        cb = dingtalk_stream.CallbackMessage()
+        cb.data = {
+            "userId": "staff_1",
+            "content": json.dumps({"cardPrivateData": {"actionIds": ["approve"], "params": click_params}}),
+        }
+        handler = _DingTalkCardCallbackHandler(ch)
+        code, response = await handler.process(cb)
+        assert code == dingtalk_stream.AckMessage.STATUS_OK
+        assert isinstance(response, dict)
+        assert response["cardData"]["cardParamMap"]["status"] == "settled"
+        assert len(queued) == 1
+        assert queued[0]["conversation_id"] == "cid_grp_1"
+        assert queued[0]["text"]["content"] == "/approve pend-dt-1"
+
+        # Duplicate click does not enqueue a second turn.
+        await handler.process(cb)
+        assert len(queued) == 1
+
 
 # ---------------------------------------------------------------------------
 # Integration tests

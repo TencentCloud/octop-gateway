@@ -32,12 +32,13 @@ from octop_gateway.models import (
     FileContent,
     ImageContent,
     InboundMessage,
+    MessageEvent,
     MessageEventType,
     TextContent,
     VideoContent,
 )
 from octop_gateway.push_routing import alias_subject_fields
-from octop_gateway.utils import close_event_stream
+from octop_gateway.utils import close_event_stream, split_markdown_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,7 @@ class WeComChannel(BaseChannel):
         self._closed_streams: set[str] = set()
         self._stream_holds: set[str] = set()
         self._stream_drains: dict[str, asyncio.Task[None]] = {}
+        self._proactive_tool_hint_at: dict[str, float] = {}
 
     def _is_duplicate(self, msg_id: str) -> bool:
         """Check and record WeCom msgid for deduplication."""
@@ -298,6 +300,23 @@ class WeComChannel(BaseChannel):
         alias_subject_fields(out, subject.subject_id, "chat_id")
         return out
 
+    async def _on_tool_start(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Throttle proactive tool-start hints so post-approval tool chains do not hit rate limits."""
+        if not self._constraints.show_tool_hints:
+            return
+        throttle = max(0.0, float(self._constraints.tool_hint_throttle))
+        now = time.monotonic()
+        last = self._proactive_tool_hint_at.get(subject.subject_id)
+        if last is not None and throttle > 0 and (now - last) < throttle:
+            return
+        self._proactive_tool_hint_at[subject.subject_id] = now
+        text = tool_hint_message(event.metadata, self._constraints, phase="start")
+        await self._rate_limited_send(subject, text)
+
+    async def _on_tool_end(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Suppress separate TOOL_END bubbles on proactive WeCom replies, matching stream mode."""
+        del subject, event
+
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send text via reply_stream, response_url, or proactive send_message.
 
@@ -360,11 +379,13 @@ class WeComChannel(BaseChannel):
             logger.warning(msg)
             raise RuntimeError(msg)
 
+        chunks = (split_markdown_chunks(text, 1800) if len(text.encode("utf-8")) > 4000 else [text]) or [text]
         try:
-            await client.send_message(
-                chat_id,
-                {"msgtype": "markdown", "markdown": {"content": text}},
-            )
+            for chunk in chunks:
+                await client.send_message(
+                    chat_id,
+                    {"msgtype": "markdown", "markdown": {"content": chunk}},
+                )
             logger.info("WeComChannel sent via send_message: chat_id=%s", str(chat_id)[:16])
         except Exception as exc:  # pylint: disable=broad-except
             # The SDK does not expose a stable exception hierarchy for proactive sends.
@@ -595,7 +616,10 @@ class WeComChannel(BaseChannel):
 
         # If no frame/ws_client available, fall back to BaseChannel buffered delivery
         if not ws_client or not frame:
-            return await super()._process_inbound(message, subject)
+            try:
+                return await super()._process_inbound(message, subject)
+            finally:
+                self._proactive_tool_hint_at.pop(subject.subject_id, None)
 
         stream_key = _stream_key(frame)
         self._release_stream(stream_key)

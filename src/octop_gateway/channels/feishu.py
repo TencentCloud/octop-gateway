@@ -7,6 +7,7 @@ sending. Supports text, images, and file messages in both DM and group chats.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import json
 import logging
@@ -31,6 +32,7 @@ from octop_gateway.channels.feishu_dedup import (
     open_dedup_store,
     resolve_dedup_db_path,
 )
+from octop_gateway.constraints import ReplyTimeoutGuard, tool_hint_message
 from octop_gateway.models import (
     AudioContent,
     ChannelSubject,
@@ -38,9 +40,11 @@ from octop_gateway.models import (
     FileContent,
     ImageContent,
     InboundMessage,
+    MessageEventType,
     TextContent,
 )
 from octop_gateway.push_routing import alias_subject_fields
+from octop_gateway.utils import close_event_stream, extract_media, extract_text, split_markdown_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +139,10 @@ class FeishuConfig(ChannelConfig):
         encrypt_key: Event encryption key (for HTTP event callbacks).
         channel_id: Optional explicit channel ID; auto-generated UUID if omitted.
         tenant_id: Optional tenant identifier for multi-tenant deployments.
+        streaming_mode: Outbound streaming strategy ('card' for in-place interactive
+            card updates via PATCH, 'off' for buffered post replies).
+        stream_update_interval: Minimum seconds between card PATCH calls.
+        max_card_length: Max characters per interactive card before splitting.
     """
 
     app_id: str = ""
@@ -144,8 +152,58 @@ class FeishuConfig(ChannelConfig):
     domain: str = "feishu"
     # Empty uses OCTOP_FEISHU_DEDUP_DB. When that is also empty, dedup stays in memory.
     dedup_db_path: str = ""
+    streaming_mode: str = "card"
+    stream_update_interval: float = 0.5
+    max_card_length: int = 24000
 
     required_credentials = ("app_id", "app_secret")
+
+
+_TYPING_REACTIONS_MAX = 500
+
+
+@dataclass
+class _ActiveFeishuStream:
+    """In-flight streaming interactive card state for one conversation."""
+
+    message_id: str | None = None
+    body_text: str = ""
+    pending_parts: list[str] | None = None
+    active_status: str = ""
+
+
+def _extract_feishu_message_id(data: dict[str, Any]) -> str | None:
+    """Extract ``data.message_id`` from a Feishu send/reply response payload."""
+    payload = data.get("data")
+    if isinstance(payload, dict):
+        msg_id = str(payload.get("message_id") or "").strip()
+        if msg_id:
+            return msg_id
+    return None
+
+
+def _build_stream_card(body_text: str, *, status_text: str = "") -> dict[str, Any]:
+    """Build an updatable Feishu interactive card for streaming replies and tool progress."""
+    normalized = re.sub(r"([^\n])(```)", r"\1\n\2", body_text).strip() if body_text else ""
+    status = status_text.strip()
+    elements: list[dict[str, Any]] = []
+    if normalized:
+        elements.append({"tag": "markdown", "content": normalized})
+        if status:
+            elements.append(
+                {
+                    "tag": "note",
+                    "elements": [{"tag": "plain_text", "content": status[:200]}],
+                }
+            )
+    elif status:
+        elements.append({"tag": "markdown", "content": status})
+    else:
+        elements.append({"tag": "markdown", "content": "..."})
+    return {
+        "config": {"wide_screen_mode": True, "update_multi": True},
+        "elements": elements,
+    }
 
 
 def _stamp_feishu_route(card: dict[str, Any], subject: ChannelSubject) -> None:
@@ -253,6 +311,9 @@ class FeishuChannel(BaseChannel):
         # restarts when Octop (or OCTOP_FEISHU_DEDUP_DB) supplies a path.
         dedup_path = resolve_dedup_db_path(config.dedup_db_path)
         self._dedup_store = open_dedup_store(dedup_path) if dedup_path else None
+        self._typing_reactions: OrderedDict[str, concurrent.futures.Future[str | None] | str | None] = OrderedDict()
+        self._typing_reactions_lock = threading.Lock()
+        self._active_stream_cards: dict[str, _ActiveFeishuStream] = {}
 
     @property
     def _api_base(self) -> str:
@@ -938,9 +999,30 @@ class FeishuChannel(BaseChannel):
     async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
         if not isinstance(card, dict):
             return False
+        await self._finalize_open_stream_card(subject.subject_id)
         content = json.dumps(card, ensure_ascii=False)
-        await self._deliver(subject, msg_type="interactive", content=content)
-        return True
+        delivered, _msg_id = await self._deliver_with_id(subject, msg_type="interactive", content=content)
+        return delivered
+
+    async def _finalize_open_stream_card(self, subject_id: str) -> None:
+        """Close any active streaming card before sending an interactive approval card."""
+        state = self._active_stream_cards.get(subject_id)
+        if state is None:
+            return
+        pending = "".join(state.pending_parts).strip() if state.pending_parts else ""
+        final_body = self._clean_output(pending) if pending else state.body_text.strip()
+        if state.pending_parts is not None:
+            state.pending_parts.clear()
+        state.active_status = ""
+        if state.message_id:
+            msg_id = state.message_id
+            state.message_id = None
+            state.body_text = ""
+            if final_body:
+                await self._patch_card_message(msg_id, _build_stream_card(final_body))
+        elif final_body:
+            state.body_text = ""
+            await self._send_text(ChannelSubject(subject_id=subject_id), final_body)
 
     def replace_approval_card(self, decision: object, source: object = None) -> object | None:
         from octop_gateway.approval import ApprovalDecision, feishu_settled_card
@@ -966,8 +1048,10 @@ class FeishuChannel(BaseChannel):
             subject: Target subject; metadata carries the routing handle.
             text: Message text (supports markdown).
         """
-        content = json.dumps(self._build_post_content(text), ensure_ascii=False)
-        await self._deliver(subject, msg_type="post", content=content)
+        chunks = split_markdown_chunks(text, self._config.max_card_length) or [text]
+        for chunk in chunks:
+            content = json.dumps(self._build_post_content(chunk), ensure_ascii=False)
+            await self._deliver(subject, msg_type="post", content=content)
 
     @staticmethod
     def _build_post_content(text: str) -> dict[str, Any]:
@@ -1053,6 +1137,16 @@ class FeishuChannel(BaseChannel):
         open a new topic instead. Falls back to a normal send when the source
         message can no longer be replied to.
         """
+        await self._deliver_with_id(subject, msg_type=msg_type, content=content)
+
+    async def _deliver_with_id(
+        self,
+        subject: ChannelSubject,
+        *,
+        msg_type: str,
+        content: str,
+    ) -> tuple[bool, str | None]:
+        """Deliver one outbound message and return ``(delivered, message_id)``."""
         meta = subject.metadata or {}
         thread_id = str(meta.get("thread_id") or "")
         raw_msg_id = str(meta.get("message_id") or "")
@@ -1061,7 +1155,7 @@ class FeishuChannel(BaseChannel):
         if thread_id and reply_to:
             data = await self._reply_message(reply_to, msg_type=msg_type, content=content)
             if data.get("code") == 0:
-                return
+                return True, _extract_feishu_message_id(data)
             logger.warning(
                 "Feishu thread reply failed (code=%s), falling back to chat send: thread=%s",
                 data.get("code"),
@@ -1069,12 +1163,310 @@ class FeishuChannel(BaseChannel):
             )
 
         receive_id = str(meta.get("to_handle") or "") or subject.subject_id
-        await self._send_message(
+        data = await self._send_message(
             receive_id=receive_id,
             receive_id_type=self._resolve_receive_id_type(receive_id, meta),
             msg_type=msg_type,
             content=content,
         )
+        if data.get("code") == 0:
+            return True, _extract_feishu_message_id(data)
+        return False, None
+
+    async def _patch_card_message(self, message_id: str, card: dict[str, Any]) -> bool:
+        """Update an interactive card in place via ``PATCH /im/v1/messages/{message_id}``."""
+        http = await self._ensure_http()
+        headers = await self._get_auth_headers()
+        url = f"{self._api_base}/im/v1/messages/{quote(message_id, safe='')}"
+        payload = {"content": json.dumps(card, ensure_ascii=False)}
+        self._mark_receipt_attempted()
+        try:
+            async with http.patch(url, headers=headers, json=payload) as resp:
+                data = await resp.json()
+                if data.get("code") == 0:
+                    self.note_outbound()
+                    self._mark_receipt_delivered()
+                    return True
+                logger.warning(
+                    "Feishu patch card failed: code=%s msg=%s message_id=%s",
+                    data.get("code"),
+                    data.get("msg", "unknown"),
+                    message_id[:16],
+                )
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, RuntimeError):
+            logger.warning("HTTP error patching Feishu card %s", message_id[:16], exc_info=True)
+        return False
+
+    async def _process_inbound(self, message: InboundMessage, subject: ChannelSubject) -> bool:
+        """Stream replies in place via Feishu interactive cards and clear Typing reaction on exit."""
+        meta = message.metadata or {}
+        inbound_msg_id = str(meta.get("message_id") or "")
+        use_card_stream = (self._config.streaming_mode or "").strip().lower() == "card" and bool(
+            self._tenant_token or (self._config.app_id and self._config.app_secret)
+        )
+        if not use_card_stream:
+            try:
+                return await super()._process_inbound(message, subject)
+            finally:
+                await self._clear_typing_reaction(inbound_msg_id)
+
+        filtered_delta_parts: list[str] = []
+        thinking_buffer: list[str] = []
+        state = _ActiveFeishuStream(pending_parts=filtered_delta_parts)
+        self._active_stream_cards[subject.subject_id] = state
+        show_thinking = self.should_show_thinking()
+        filter_failed = False
+        in_think_tag = False
+        card_supported = True
+        last_edit_at = 0.0
+        succeeded = False
+        interval = max(0.1, float(self._config.stream_update_interval))
+        timeout_guard: ReplyTimeoutGuard | None = None
+
+        def _append_delta(chunk: str) -> bool:
+            nonlocal filter_failed, in_think_tag
+            if not chunk or filter_failed:
+                return False
+            visible = chunk
+            if not show_thinking:
+                if in_think_tag:
+                    end_idx = visible.find("</think>")
+                    if end_idx == -1:
+                        return False
+                    visible = visible[end_idx + len("</think>") :]
+                    in_think_tag = False
+                if "<think>" in visible:
+                    visible = re.sub(r"<think>.*?</think>", "", visible, flags=re.DOTALL)
+                    start_idx = visible.find("<think>")
+                    if start_idx != -1:
+                        visible = visible[:start_idx]
+                        in_think_tag = True
+            if not visible:
+                return False
+            filtered = self._filter_outbound_text(visible, clean=False)
+            if filtered is None:
+                filter_failed = True
+                return False
+            if filtered:
+                filtered_delta_parts.append(filtered)
+                return True
+            return False
+
+        async def _send_filtered(text: str) -> None:
+            nonlocal filter_failed
+            if filter_failed:
+                return
+            filtered = self._filter_outbound_text(text, clean=True)
+            if filtered is None:
+                filter_failed = True
+                return
+            if filtered.strip():
+                await self.reply_text(subject, filtered)
+
+        async def _push_card_snapshot(body_text: str, *, status_text: str = "") -> bool:
+            nonlocal card_supported
+            if not card_supported:
+                return False
+            card = _build_stream_card(body_text, status_text=status_text)
+            if state.message_id:
+                ok = await self._patch_card_message(state.message_id, card)
+                if ok:
+                    state.body_text = body_text
+                return ok
+            try:
+                await self._acquire_rate_slot()
+                self._mark_receipt_attempted()
+                delivered, msg_id = await self._deliver_with_id(
+                    subject,
+                    msg_type="interactive",
+                    content=json.dumps(card, ensure_ascii=False),
+                )
+            except Exception:  # pylint: disable=broad-except
+                logger.warning("Feishu streaming card create failed; falling back to post", exc_info=True)
+                card_supported = False
+                return False
+            if not delivered:
+                card_supported = False
+                return False
+            self._mark_receipt_delivered()
+            state.body_text = body_text
+            if msg_id:
+                state.message_id = msg_id
+            else:
+                # Sent successfully without a returned message_id; avoid sending duplicate cards.
+                card_supported = False
+            return True
+
+        async def _flush_thinking() -> None:
+            if not thinking_buffer:
+                return
+            thinking_text = "".join(thinking_buffer).strip()
+            thinking_buffer.clear()
+            if thinking_text and not filter_failed:
+                formatted = self._constraints.thinking_template.format(content=thinking_text)
+                await _send_filtered(formatted)
+
+        async def _flush_deltas(*, reset_stream: bool = False) -> None:
+            if filter_failed:
+                filtered_delta_parts.clear()
+                state.active_status = ""
+                if reset_stream:
+                    state.message_id = None
+                    state.body_text = ""
+                return
+            raw_joined = "".join(filtered_delta_parts)
+            filtered_delta_parts.clear()
+            final_text = self._clean_output(raw_joined)
+            state.active_status = ""
+            if final_text:
+                chunks = split_markdown_chunks(final_text, self._config.max_card_length) or [final_text]
+                if state.message_id:
+                    updated = await self._patch_card_message(state.message_id, _build_stream_card(chunks[0]))
+                    if not updated:
+                        await self.reply_text(subject, chunks[0])
+                    for extra in chunks[1:]:
+                        await self.reply_text(subject, extra)
+                elif card_supported:
+                    sent_card = await _push_card_snapshot(chunks[0])
+                    if not sent_card:
+                        await self.reply_text(subject, chunks[0])
+                    for extra in chunks[1:]:
+                        await self.reply_text(subject, extra)
+                elif chunks[0] != state.body_text:
+                    for chunk in chunks:
+                        await self.reply_text(subject, chunk)
+            elif state.message_id and state.body_text:
+                await self._patch_card_message(state.message_id, _build_stream_card(state.body_text))
+            if reset_stream:
+                state.message_id = None
+                state.body_text = ""
+
+        if self._constraints.reply_timeout > 0:
+
+            async def _on_reply_timeout() -> None:
+                if self._constraints.timeout_strategy == "placeholder" and not self._has_outbound_text_filter():
+                    placeholder = self._constraints.placeholder_text
+                    if not await _push_card_snapshot("", status_text=placeholder):
+                        await self._rate_limited_send(subject, placeholder)
+
+            timeout_guard = ReplyTimeoutGuard(
+                timeout=self._constraints.reply_timeout,
+                on_timeout=_on_reply_timeout,
+            )
+            timeout_guard.start()
+
+        events: Any = None
+        try:
+            events = self._processor(message)
+            async for event in events:
+                ev_text = extract_text(event.content)
+                ev_media = extract_media(event.content)
+                if event.type == MessageEventType.DELTA and ev_text:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    state.active_status = ""
+                    if _append_delta(ev_text) and not filter_failed and card_supported:
+                        now = time.monotonic()
+                        if now - last_edit_at >= interval:
+                            current_text = self._clean_output("".join(filtered_delta_parts))
+                            if current_text:
+                                chunks = split_markdown_chunks(current_text, self._config.max_card_length)
+                                if chunks and await _push_card_snapshot(chunks[0]):
+                                    last_edit_at = now
+                elif event.type == MessageEventType.THINKING and show_thinking:
+                    if not filter_failed:
+                        for part in event.content:
+                            if isinstance(part, TextContent) and part.text:
+                                formatted = self._constraints.thinking_template.format(content=part.text.strip())
+                                await _send_filtered(formatted)
+                elif event.type == MessageEventType.THINKING_DELTA and show_thinking:
+                    if not filter_failed:
+                        for part in event.content:
+                            if isinstance(part, TextContent) and part.text:
+                                thinking_buffer.append(part.text)
+                elif event.type == MessageEventType.TOOL_START:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    if self._constraints.show_tool_hints and not filter_failed and not self._has_outbound_text_filter():
+                        hint = tool_hint_message(event.metadata, self._constraints, phase="start")
+                        filtered_hint = self._filter_outbound_text(hint, clean=True)
+                        if filtered_hint is None:
+                            filter_failed = True
+                        elif filtered_hint.strip():
+                            state.active_status = filtered_hint.strip()
+                            now = time.monotonic()
+                            if card_supported and (state.message_id is None or now - last_edit_at >= interval):
+                                current_body = self._clean_output("".join(filtered_delta_parts))
+                                if await _push_card_snapshot(current_body, status_text=state.active_status):
+                                    last_edit_at = now
+                            elif not card_supported and not state.body_text:
+                                await self.reply_text(subject, state.active_status)
+                elif event.type == MessageEventType.TOOL_END:
+                    state.active_status = ""
+                elif event.type == MessageEventType.FLUSH:
+                    in_think_tag = False
+                    await _flush_thinking()
+                    await _flush_deltas(reset_stream=True)
+                elif event.type == MessageEventType.MESSAGE:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    await _flush_thinking()
+                    await _flush_deltas(reset_stream=True)
+                    if ev_text:
+                        await _send_filtered(ev_text)
+                    if not filter_failed:
+                        for m in ev_media:
+                            await self.reply_media(subject, m)
+                elif event.type == MessageEventType.ERROR:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    await _flush_deltas(reset_stream=True)
+                    error_text = event.error or "An unexpected error occurred."
+                    await _send_filtered(error_text)
+                    break
+                elif event.type == MessageEventType.COMPLETED:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    succeeded = True
+                    break
+
+            if succeeded and not filter_failed:
+                tail = self._finish_outbound_text_filter(clean=False)
+                if tail is None:
+                    filter_failed = True
+                elif tail:
+                    filtered_delta_parts.append(tail)
+            elif filter_failed:
+                self._suppress_outbound_text_filter_finish()
+
+            if filter_failed:
+                filtered_delta_parts.clear()
+                thinking_buffer.clear()
+                return False
+
+            await _flush_thinking()
+            await _flush_deltas()
+            return succeeded
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Error processing Feishu stream message: channel=%s session=%s",
+                self.channel_id,
+                message.channel_session_id,
+            )
+            if timeout_guard:
+                timeout_guard.cancel()
+            await _flush_deltas(reset_stream=True)
+            await _send_filtered("An error occurred while processing your message.")
+            if filter_failed:
+                self._suppress_outbound_text_filter_finish()
+            return False
+        finally:
+            self._active_stream_cards.pop(subject.subject_id, None)
+            if timeout_guard:
+                timeout_guard.cancel()
+            if events is not None:
+                await close_event_stream(events)
+            await self._clear_typing_reaction(inbound_msg_id)
 
     async def _reply_message(self, message_id: str, *, msg_type: str, content: str) -> dict[str, Any]:
         """Reply to a message inside its thread via the Feishu reply API."""
@@ -1267,40 +1659,75 @@ class FeishuChannel(BaseChannel):
         run_coroutine_threadsafe, ensuring the shared aiohttp session and
         asyncio primitives are used in the correct loop context.
         """
+        if not message_id or message_id.startswith("card:"):
+            return
         loop = self._main_loop
         if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._add_reaction(message_id, emoji_type), loop)
+            fut = asyncio.run_coroutine_threadsafe(self._add_reaction(message_id, emoji_type), loop)
+            if emoji_type == "Typing":
+                with self._typing_reactions_lock:
+                    self._typing_reactions[message_id] = fut
+                    self._typing_reactions.move_to_end(message_id)
+                    while len(self._typing_reactions) > _TYPING_REACTIONS_MAX:
+                        self._typing_reactions.popitem(last=False)
         else:
             logger.debug("Feishu: main loop not available, skipping reaction")
 
-    async def _add_reaction(self, message_id: str, emoji_type: str = "Typing") -> None:
-        """Add an emoji reaction to a Feishu message via API.
-
-        Runs in the main event loop (dispatched by _add_reaction_async).
-        Uses a fresh aiohttp session for the actual POST to avoid holding
-        the shared session during a fire-and-forget operation.
-
-        Args:
-            message_id: The message to react to.
-            emoji_type: Feishu emoji type string (e.g. "Typing", "THUMBSUP", "OK").
-        """
+    async def _add_reaction(self, message_id: str, emoji_type: str = "Typing") -> str | None:
+        """Add an emoji reaction to a Feishu message via API and return ``reaction_id``."""
+        if not message_id or message_id.startswith("card:"):
+            return None
         try:
-            token = await self._refresh_token()
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            }
-            url = f"{self._api_base}/im/v1/messages/{message_id}/reactions"
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            url = f"{self._api_base}/im/v1/messages/{quote(message_id, safe='')}/reactions"
             payload = {"reaction_type": {"emoji_type": emoji_type}}
 
-            async with aiohttp.ClientSession() as session, session.post(url, headers=headers, json=payload) as resp:
+            async with http.post(url, headers=headers, json=payload) as resp:
                 if resp.status == 200:
+                    data = await resp.json()
+                    reaction_id = str((data.get("data") or {}).get("reaction_id") or "").strip() or None
+                    if emoji_type == "Typing":
+                        with self._typing_reactions_lock:
+                            if message_id in self._typing_reactions:
+                                self._typing_reactions[message_id] = reaction_id
                     logger.debug("Feishu reaction added: %s on %s", emoji_type, message_id[:16])
-                else:
-                    body = await resp.text()
-                    logger.debug("Feishu reaction failed: %d %s", resp.status, body[:100])
-        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
+                    return reaction_id
+                body = await resp.text()
+                logger.debug("Feishu reaction failed: %d %s", resp.status, body[:100])
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, RuntimeError):
             logger.debug("Feishu _add_reaction error for %s", message_id[:16], exc_info=True)
+        return None
+
+    async def _clear_typing_reaction(self, message_id: str) -> None:
+        """Remove any active Typing reaction tracked for *message_id*."""
+        if not message_id or message_id.startswith("card:"):
+            return
+        with self._typing_reactions_lock:
+            entry = self._typing_reactions.pop(message_id, None)
+        if entry is None:
+            return
+        reaction_id: str | None = None
+        if isinstance(entry, str):
+            reaction_id = entry
+        elif isinstance(entry, concurrent.futures.Future):
+            try:
+                reaction_id = await asyncio.wait_for(asyncio.wrap_future(entry), timeout=2.0)
+            except (TimeoutError, asyncio.CancelledError, Exception):  # pylint: disable=broad-except
+                reaction_id = None
+        if not reaction_id:
+            return
+        try:
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            url = (
+                f"{self._api_base}/im/v1/messages/{quote(message_id, safe='')}/reactions/{quote(reaction_id, safe='')}"
+            )
+            async with http.delete(url, headers=headers) as resp:
+                if resp.status == 200:
+                    logger.debug("Feishu reaction removed: %s on %s", reaction_id[:16], message_id[:16])
+        except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError, RuntimeError):
+            logger.debug("Feishu _clear_typing_reaction error for %s", message_id[:16], exc_info=True)
 
     # =========================================================================
     # Inbound Parsing
