@@ -182,27 +182,44 @@ def _extract_feishu_message_id(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _normalize_feishu_markdown(text: str) -> str:
+    """Prepare Markdown for Feishu's card renderer.
+
+    Fences must start at column 0. A fence that is indented or glued to the
+    previous line is shown as source instead of a code block.
+    """
+    normalized = text.replace("\r\n", "\n")
+    normalized = re.sub(r"([^\n])(```)", r"\1\n\2", normalized)
+    lines = [line.lstrip() if line.lstrip().startswith("```") else line for line in normalized.split("\n")]
+    return "\n".join(lines).strip()
+
+
 def _build_stream_card(body_text: str, *, status_text: str = "") -> dict[str, Any]:
-    """Build an updatable Feishu interactive card for streaming replies and tool progress."""
-    normalized = re.sub(r"([^\n])(```)", r"\1\n\2", body_text).strip() if body_text else ""
+    """Build an updatable Feishu card for streaming replies and tool progress.
+
+    Schema 2.0 is required. JSON 1.0 markdown leaves headings, quotes, and
+    tables as source text, which is what shows up on the answer after approval.
+    """
+    normalized = _normalize_feishu_markdown(body_text) if body_text else ""
     status = status_text.strip()
     elements: list[dict[str, Any]] = []
     if normalized:
-        elements.append({"tag": "markdown", "content": normalized})
-        if status:
-            elements.append(
-                {
-                    "tag": "note",
-                    "elements": [{"tag": "plain_text", "content": status[:200]}],
-                }
-            )
-    elif status:
-        elements.append({"tag": "markdown", "content": status})
-    else:
-        elements.append({"tag": "markdown", "content": "..."})
+        elements.append({"tag": "markdown", "element_id": "answer", "content": normalized})
+    if status:
+        elements.append(
+            {
+                "tag": "markdown",
+                "element_id": "status",
+                "content": status[:200],
+                "text_size": "notation",
+            }
+        )
+    if not elements:
+        elements.append({"tag": "markdown", "element_id": "answer", "content": "..."})
     return {
-        "config": {"wide_screen_mode": True, "update_multi": True},
-        "elements": elements,
+        "schema": "2.0",
+        "config": {"update_multi": True},
+        "body": {"elements": elements},
     }
 
 
@@ -1060,8 +1077,7 @@ class FeishuChannel(BaseChannel):
         Feishu 'post' message format uses nested content rows,
         each row containing elements with tags (md, img, etc.).
         """
-        # Normalize: ensure newline before code fences for proper rendering
-        normalized = re.sub(r"([^\n])(```)", r"\1\n\2", text) if text else ""
+        normalized = _normalize_feishu_markdown(text) if text else ""
 
         content_rows: list[list[dict[str, Any]]] = []
         if normalized:

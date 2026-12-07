@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 飞书流式回复改用卡片 JSON 2.0。JSON 1.0 的富文本不会渲染标题、引用和表格，审批完成后的 Markdown 答案会按原文显示。
 - 修复企业微信长连接模式在流式气泡已开启（或 `<think>` 剥离后留下纯空白分片）时调用不支持的 `stream_with_template_card` 导致原生审批卡片静默丢失的问题；改为先结束当前流式气泡再通过 `aibot_send_msg` 推送模板卡片，未开启流时直接在回调帧回复模板卡片并拆分多行标题描述。
 - 修复 QQ 私聊原生审批卡片使用持久化会话下发时丢失活跃回合 `msg_id`，导致点击审批恢复执行后退回整块静态发送的问题。
 - 修复飞书私聊及普通群聊点击原生审批卡片时将 `subject_id` 误写为 `thread_id` 并对合成 ID `card:...` 调用话题回复接口报错的问题；话题会话改为回复卡片真实 `open_message_id`。

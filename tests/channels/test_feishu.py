@@ -1192,16 +1192,20 @@ async def test_feishu_streaming_card_updates_in_place_and_clears_typing_reaction
     assert len(msg_posts) == 1
     assert msg_posts[0][1]["msg_type"] == "interactive"
     first_card = json.loads(str(msg_posts[0][1]["content"]))
+    assert first_card["schema"] == "2.0"
     assert first_card["config"]["update_multi"] is True
+    assert "elements" not in first_card
+    assert all(el["tag"] == "markdown" for el in first_card["body"]["elements"])
     assert "🔧 正在执行命令" in json.dumps(first_card, ensure_ascii=False)
 
     assert len(patches) >= 2
     assert all("/im/v1/messages/om_stream_card_1" in url for url, _ in patches)
     final_card = json.loads(str(patches[-1][1]["content"]))
-    final_dump = json.dumps(final_card, ensure_ascii=False)
-    assert "第一段内容" in final_dump
-    assert "第二段内容" in final_dump
-    assert "🔧 正在执行命令" not in final_dump
+    final_answer = next(el for el in final_card["body"]["elements"] if el.get("element_id") == "answer")
+    assert final_answer["tag"] == "markdown"
+    assert "第一段内容" in final_answer["content"]
+    assert "第二段内容" in final_answer["content"]
+    assert "🔧 正在执行命令" not in json.dumps(final_card, ensure_ascii=False)
     assert any(url.endswith("/im/v1/messages/om_inbound_1/reactions/react_typing_1") for url in deletes)
 
 
