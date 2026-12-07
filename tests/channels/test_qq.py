@@ -2060,3 +2060,63 @@ async def test_qq_group_button_click_preserves_route() -> None:
     assert body["id"] == "user-msg-1"
     assert body["group_openid"] == "group-openid"
     assert body["author"]["member_openid"] == "member-openid"
+
+
+@pytest.mark.asyncio
+async def test_qq_send_text_splits_oversized_markdown_preserving_code_fences() -> None:
+    cfg = QQConfig(app_id="app1", secret="sec1", max_message_length=240)
+    channel = QQChannel(processor=_noop_processor, config=cfg)
+    sent_payloads: list[dict[str, object]] = []
+
+    async def _fake_try_send(
+        _to_handle: str,
+        payload: dict[str, object],
+        _msg_type: str,
+        _meta: dict[str, object],
+    ) -> tuple[bool, int, str]:
+        sent_payloads.append(dict(payload))
+        return True, 200, "{}"
+
+    channel._try_send_message = _fake_try_send  # type: ignore[method-assign]
+    subject = _qq_subject("group-1", msg_type="group", group_openid="group-1", msg_id="msg-split-1")
+    long_md = "结果如下：\n```python\n" + "\n".join(f"val_{i} = {i}" for i in range(30)) + "\n```"
+    await channel._send_text(subject, long_md)
+
+    assert len(sent_payloads) >= 2
+    seqs = [p["msg_seq"] for p in sent_payloads]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    for item in sent_payloads:
+        md = str((item.get("markdown") or {}).get("content") or "")  # type: ignore[union-attr]
+        assert len(md) <= 240
+        assert md.count("```") % 2 == 0
+
+
+@pytest.mark.asyncio
+async def test_qq_group_reply_timeout_emits_placeholder_when_slow() -> None:
+    async def _slow_group_processor(_msg: InboundMessage):
+        await asyncio.sleep(0.1)
+        yield MessageEvent.delta("群聊最终回复")
+        yield MessageEvent.completed()
+
+    cfg = QQConfig(app_id="app1", secret="sec1", group_reply_timeout=0.05)
+    channel = QQChannel(processor=_slow_group_processor, config=cfg)
+    sent_texts: list[str] = []
+
+    async def _fake_send_text(_subject: ChannelSubject, text: str) -> None:
+        sent_texts.append(text)
+
+    channel._send_text = _fake_send_text  # type: ignore[method-assign]
+    await channel.handle_inbound(
+        {
+            "t": "GROUP_AT_MESSAGE_CREATE",
+            "d": {
+                "id": "grp-slow-1",
+                "content": "请分析日志",
+                "group_openid": "group-slow",
+                "author": {"member_openid": "member-1"},
+            },
+        }
+    )
+
+    assert len(sent_texts) == 2
+    assert sent_texts[-1] == "群聊最终回复"

@@ -25,7 +25,7 @@ from urllib.parse import quote, urljoin, urlparse
 import aiohttp
 from aiohttp import http_exceptions as aiohttp_http_exceptions
 
-from octop_gateway.channel import _ERROR_PAGE_MIME_TYPES, BaseChannel, ChannelConfig, MessageProcessor
+from octop_gateway.channel import _ERROR_PAGE_MIME_TYPES, BaseChannel, ChannelConfig, MessageProcessor, _inbound_receipt
 from octop_gateway.channels.qq.login_qr import QQBotQRCredentials
 from octop_gateway.channels.qq.stream import (
     STREAM_DONE,
@@ -34,7 +34,7 @@ from octop_gateway.channels.qq.stream import (
     reconcile_stream_text,
 )
 from octop_gateway.channels.qq.stream_blocks import stable_markdown_prefix
-from octop_gateway.constraints import ChannelConstraints, RateLimiter, tool_hint_message
+from octop_gateway.constraints import ChannelConstraints, RateLimiter, ReplyTimeoutGuard, tool_hint_message
 from octop_gateway.format_tables import convert_tables_to_plain
 from octop_gateway.group_context import GroupContextConfig
 from octop_gateway.models import (
@@ -46,11 +46,12 @@ from octop_gateway.models import (
     GroupContextMessage,
     ImageContent,
     InboundMessage,
+    MessageEvent,
     MessageEventType,
     TextContent,
     VideoContent,
 )
-from octop_gateway.utils import close_event_stream, extract_media, extract_text
+from octop_gateway.utils import close_event_stream, extract_media, extract_text, split_markdown_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +341,8 @@ class QQConfig(ChannelConfig):
     stream_throttle_ms: int = 150
     stream_hold_keepalive_s: float = 3.0
     stream_done_retries: int = 3
+    max_message_length: int = 2000
+    group_reply_timeout: float = 12.0
     group_context: GroupContextConfig = field(
         default_factory=lambda: GroupContextConfig(
             enabled=True,
@@ -469,6 +472,8 @@ class QQChannel(BaseChannel):
         self._sent_references: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._active_c2c_stream: StreamSession | None = None
         self._active_c2c_subjects: dict[str, ChannelSubject] = {}
+        self._has_custom_constraints = constraints is not None
+        self._tool_hint_at: dict[str, float] = {}
 
     def _default_constraints(self) -> ChannelConstraints:
         return ChannelConstraints(
@@ -758,6 +763,23 @@ class QQChannel(BaseChannel):
         except Exception:
             logger.exception("QQ interaction ack failed: %s", interaction_id)
 
+    async def _on_tool_start(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Throttle static tool-start hints to conserve QQ passive reply slots."""
+        if not self._constraints.show_tool_hints:
+            return
+        throttle = max(0.0, float(self._constraints.tool_hint_throttle))
+        now = time.monotonic()
+        last = self._tool_hint_at.get(subject.subject_id)
+        if last is not None and throttle > 0 and (now - last) < throttle:
+            return
+        self._tool_hint_at[subject.subject_id] = now
+        text = tool_hint_message(event.metadata, self._constraints, phase="start")
+        await self._rate_limited_send(subject, text)
+
+    async def _on_tool_end(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Suppress separate TOOL_END messages so QQ's 5-reply passive limit is preserved."""
+        del subject, event
+
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send a plain text message to the specified destination.
 
@@ -766,6 +788,13 @@ class QQChannel(BaseChannel):
         text (msg_type=0) and caches the failure to skip markdown next time.
         """
         text = convert_tables_to_plain(text)
+        cfg = getattr(self, "_config", None)
+        max_len = cfg.max_message_length if cfg is not None else 2000
+        chunks = split_markdown_chunks(text, max_len) or [text]
+        for chunk in chunks:
+            await self._send_single_text(subject, chunk)
+
+    async def _send_single_text(self, subject: ChannelSubject, text: str) -> None:
         msg_type, meta = self._resolve_send_routing(subject)
         msg_id = meta.get("msg_id")
 
@@ -834,10 +863,15 @@ class QQChannel(BaseChannel):
 
         # Send text content
         if text_parts:
-            payload: dict[str, Any] = {"content": "\n".join(text_parts)}
-            if msg_id:
-                payload["msg_id"] = msg_id
-            await self._send_message(subject.subject_id, payload, msg_type, meta)
+            combined = "\n".join(text_parts)
+            cfg = getattr(self, "_config", None)
+            max_len = cfg.max_message_length if cfg is not None else 2000
+            chunks = split_markdown_chunks(combined, max_len) or [combined]
+            for chunk in chunks:
+                payload: dict[str, Any] = {"content": chunk}
+                if msg_id:
+                    payload["msg_id"] = msg_id
+                await self._send_message(subject.subject_id, payload, msg_type, meta)
 
         # Send media items individually
         for media in media_parts:
@@ -946,7 +980,33 @@ class QQChannel(BaseChannel):
         still flushes the tail.
         """
         if not self._should_stream_c2c(subject):
-            return await super()._process_inbound(message, subject)
+            msg_type, _meta = self._resolve_send_routing(subject)
+            group_guard: ReplyTimeoutGuard | None = None
+            if (
+                msg_type == "group"
+                and not self._has_custom_constraints
+                and self._config.group_reply_timeout > 0
+                and self._constraints.reply_timeout == 0
+            ):
+
+                async def _on_group_timeout() -> None:
+                    receipt = _inbound_receipt.get()
+                    if receipt is not None and receipt.delivered:
+                        return
+                    if not self._has_outbound_text_filter():
+                        await self._rate_limited_send(subject, self._constraints.placeholder_text)
+
+                group_guard = ReplyTimeoutGuard(
+                    timeout=self._config.group_reply_timeout,
+                    on_timeout=_on_group_timeout,
+                )
+                group_guard.start()
+            try:
+                return await super()._process_inbound(message, subject)
+            finally:
+                if group_guard is not None:
+                    group_guard.cancel()
+                self._tool_hint_at.pop(subject.subject_id, None)
 
         await self._acquire_rate_slot()
         _, meta = self._resolve_send_routing(subject)
