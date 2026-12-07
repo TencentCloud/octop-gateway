@@ -118,12 +118,26 @@ def wecom_template_card(prompt: ApprovalPrompt) -> dict[str, object]:
                 "key": wecom_button_key(choice.choice_id, choice.settled),
             }
         )
+    body = prompt.body.strip()
+    head, sep, rest = body.partition("\n")
+    main_title: dict[str, str] = {"title": prompt.title[:26]}
+    sub_title = ""
+    if sep:
+        if head.strip():
+            main_title["desc"] = head.strip()[:30]
+        sub_title = rest.strip()[:112]
+    elif len(body) <= 30:
+        main_title["desc"] = body
+    else:
+        sub_title = body[:112]
     card: dict[str, object] = {
         "card_type": "button_interaction",
-        "main_title": {"title": prompt.title[:40], "desc": prompt.body[:160]},
+        "main_title": main_title,
         "task_id": prompt.request_id[:128],
         "button_list": buttons,
     }
+    if sub_title:
+        card["sub_title_text"] = sub_title
     return card
 
 

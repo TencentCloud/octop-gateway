@@ -377,10 +377,11 @@ class _FakeWSClient:
         self.calls: list[dict] = []
         self.media_replies: list[tuple[dict, str, str]] = []
         self.combined: list[dict] = []
-        self.template_cards: list[dict] = []
+        self.template_cards: list[tuple[dict, dict]] = []
+        self.proactive_messages: list[tuple[str, dict]] = []
 
     async def reply_stream(self, *, frame, stream_id, content, finish):
-        self.calls.append({"content": content, "finish": finish, "stream_id": stream_id})
+        self.calls.append({"content": content, "finish": finish, "stream_id": stream_id, "frame": frame})
 
     async def reply_stream_with_card(
         self,
@@ -403,8 +404,10 @@ class _FakeWSClient:
         )
 
     async def reply_template_card(self, frame, card):
-        del frame
-        self.template_cards.append(card)
+        self.template_cards.append((frame, card))
+
+    async def send_message(self, chatid, body):
+        self.proactive_messages.append((chatid, body))
 
     async def upload_media(self, data, *, type, filename):
         return {"media_id": "MEDIA_FROM_EVENT"}
@@ -597,7 +600,10 @@ class TestWeComStreamConstraints:
 
     @pytest.mark.asyncio
     async def test_approval_card_finishes_the_open_stream(self) -> None:
-        """Pausing for approval must end the breathing bubble on that callback."""
+        """Pausing for approval must finish the open stream via reply_stream and push the card via send_message.
+
+        WeCom WebSocket ``aibot_respond_msg`` does not support ``stream_with_template_card``.
+        """
         card = {"card_type": "button_interaction", "task_id": "hitl-1"}
 
         async def pauses(msg: InboundMessage):
@@ -606,7 +612,9 @@ class TestWeComStreamConstraints:
             assert live is not None
             # The saved session used for the card does not keep the callback frame.
             saved = ChannelSubject(subject_id=live.subject_id, metadata={})
-            await ch.send_approval_card(saved, card)
+            sent = await ch.send_approval_card(saved, card)
+            assert sent is True
+            yield MessageEvent.completed()
 
         ch = WeComChannel(processor=pauses, config=_make_config())
         ch._constraints.reply_timeout = 0
@@ -621,30 +629,68 @@ class TestWeComStreamConstraints:
         frame = {"headers": {"req_id": "req-approval"}, "body": {}}
         await ch.handle_inbound(_make_stream_payload(ws) | {"_frame": frame})
 
-        assert ws.calls
+        assert len(ws.calls) == 2
         assert ws.calls[0]["finish"] is False
         assert "先看一下" in ws.calls[0]["content"]
-        assert all(call["finish"] is False for call in ws.calls)
-        assert len(ws.combined) == 1
-        assert ws.combined[0]["finish"] is True
-        assert ws.combined[0]["template_card"] == card
-        assert "先看一下" in ws.combined[0]["content"]
-        assert ws.combined[0]["stream_id"] == ws.calls[0]["stream_id"]
-        assert ws.combined[0]["frame"] is frame
+        assert ws.calls[1]["finish"] is True
+        assert "先看一下" in ws.calls[1]["content"]
+        assert ws.calls[1]["stream_id"] == ws.calls[0]["stream_id"]
+        assert ws.calls[1]["frame"] is frame
+        assert ws.combined == []
         assert ws.template_cards == []
+        assert ws.proactive_messages == [
+            ("user_001", {"msgtype": "template_card", "template_card": card}),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_approval_card_before_stream_opens_replies_on_active_frame(self) -> None:
+        """Whitespace-only output after <think> stripping must not open an empty bubble;
+        the approval card replies directly on the active callback frame without a trailing '✅'.
+        """
+        card = {"card_type": "button_interaction", "task_id": "hitl-direct"}
+
+        async def pauses_immediately(msg: InboundMessage):
+            yield MessageEvent.typing()
+            yield MessageEvent.delta("<think>checking disk</think>\n\n\n")
+            live = msg.channel_subject
+            assert live is not None
+            saved = ChannelSubject(subject_id=live.subject_id, metadata={})
+            sent = await ch.send_approval_card(saved, card)
+            assert sent is True
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=pauses_immediately, config=_make_config())
+        ch._constraints.reply_timeout = 0
+        ch._constraints.timeout_strategy = "none"
+
+        async def _noop() -> None:
+            return None
+
+        ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+        ws = _FakeWSClient()
+        ch._ws_client = ws
+        frame = {"headers": {"req_id": "req-direct"}, "body": {}}
+        receipt = await ch.dispatch_inbound(_make_stream_payload(ws) | {"_frame": frame})
+
+        assert receipt.delivered is True
+        assert ws.calls == []
+        assert ws.combined == []
+        assert ws.proactive_messages == []
+        assert ws.template_cards == [(frame, card)]
 
     @pytest.mark.asyncio
     async def test_approval_card_without_stream_uses_template_card(self) -> None:
         ch = WeComChannel(processor=_noop_processor, config=_make_config())
         ws = _FakeWSClient()
         ch._ws_client = ws
+        frame = {"headers": {"req_id": "req-plain"}}
         subject = ChannelSubject(
             subject_id="user_001",
-            metadata={"_frame": {"headers": {"req_id": "req-plain"}}},
+            metadata={"_frame": frame},
         )
         sent = await ch.send_approval_card(subject, {"task_id": "hitl-2"})
         assert sent is True
-        assert ws.template_cards == [{"task_id": "hitl-2"}]
+        assert ws.template_cards == [(frame, {"task_id": "hitl-2"})]
         assert ws.combined == []
 
 

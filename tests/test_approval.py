@@ -118,6 +118,24 @@ def test_wecom_card_uses_task_id() -> None:
     card = wecom_template_card(_prompt())
     assert card["task_id"] == "pend1"
     assert card["button_list"][0]["key"] == "approve"
+    assert card["main_title"] == {"title": "Allow bash?", "desc": "rm -rf tmp"}
+    assert "sub_title_text" not in card
+
+
+def test_wecom_card_splits_multiline_body_into_desc_and_subtitle() -> None:
+    prompt = ApprovalPrompt(
+        request_id="pend2",
+        kind="approval",
+        title="需要确认这次操作",
+        body="执行指令\npython3 -c 'print(123)'\n" + ("x" * 200),
+        choices=(ApprovalChoice("approve", "允许执行", "primary"),),
+    )
+    card = wecom_template_card(prompt)
+    assert card["main_title"] == {"title": "需要确认这次操作", "desc": "执行指令"}
+    sub_title = card.get("sub_title_text")
+    assert isinstance(sub_title, str)
+    assert sub_title.startswith("python3 -c 'print(123)'")
+    assert len(sub_title) <= 112
 
 
 def test_choice_reply_text() -> None:
