@@ -58,6 +58,7 @@ async def test_qq_outbound_paths_flatten_tables(content):
 async def test_weixin_outbound_flattens_before_splitting():
     ch = WeixinChannel.__new__(WeixinChannel)
     ch._user_key = lambda _: "user"
+    ch._turns = {}
     ch._send_lock = lambda _: asyncio.Lock()
     ch._mark_content = AsyncMock()
     ch._dispatch_text = AsyncMock()

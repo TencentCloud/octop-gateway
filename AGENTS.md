@@ -479,13 +479,19 @@ def _default_constraints(self) -> ChannelConstraints:
 
 ### Streaming channel overrides
 
-Channels whose protocol pushes partial updates of *the same logical user-visible message* override `handle_inbound` directly (currently only WeCom's `reply_stream`). They must:
+Channels whose protocol pushes partial updates of *the same logical user-visible message* override `_process_inbound` (WeCom `reply_stream`, QQ stream, Xiaoyi) or `_preprocess_inbound` (Weixin) while keeping the shared `_prepare_inbound` / `_finalize_inbound` lifecycle intact. Streaming channels must:
 
-1. Acquire **exactly one** rate-limit slot before the stream loop starts. Subsequent partial updates are not separate sends; do not re-acquire.
+1. Acquire **exactly one** rate-limit slot before the stream loop starts. Subsequent partial updates are not separate sends; do not re-acquire. Coalesce rapid token deltas (~150ms interval after an immediate first chunk) so per-frame RTTs do not bottleneck generation, and flush on `finish=True`.
 2. When `timeout_strategy == "placeholder"` and `reply_timeout > 0`, wrap the *first* processor event in a bounded wait. On timeout, emit the placeholder via the stream API and continue waiting for the real event (do NOT cancel the underlying processor — use `asyncio.wait` rather than `asyncio.wait_for`).
 3. Use `self._constraints.placeholder_text` for terminating error chunks so manager-level overrides (`manager.set_constraints(placeholder_texts=...)`) take effect.
+4. **Close open streams on approval / early exit:** When a protocol shares one callback `req_id` between progressive stream frames and native cards (e.g. WeCom `reply_stream` + `template_card`), pausing for `send_approval_card` or cancelling the turn MUST stop pending throttled updates and finish the open stream (`finish=True` or `reply_stream_with_card`) on that original callback frame — otherwise the client keeps its "breathing" indicator alive even after the post-approval proactive reply arrives.
 
-Everything else overrides `_process_inbound` (QQ stream, Xiaoyi) or `_preprocess_inbound` (Weixin) and keeps the shared `_prepare_inbound` / `_finalize_inbound` lifecycle intact.
+### Native approval cards & callback routing
+
+Channels with interactive buttons implement `approval_card()`, `send_approval_card()`, and `replace_approval_card()` on `BaseChannel` (`approval.py`); channels without cards automatically fall back to numbered plain text via `request_approval()`.
+
+- **Never reuse interaction/card callback IDs as message `msg_id`:** Platforms like QQ reject passive replies anchored to an interaction ID. Carry the original inbound `msg_id` in button payload metadata (or fall back to proactive push when absent/expired), and never persist ephemeral passive-reply fields (`_frame`, `response_url`, `context_token`) into durable push metadata (`push_routing.py`).
+- **`CancelledError` in SDK threads:** In Python 3.12+, `asyncio.CancelledError` inherits from `BaseException`, not `Exception`. Background SDK WebSocket threads (e.g. `lark-oapi`, `wecom-aibot-sdk`) and stream teardown `finally` blocks must explicitly handle `CancelledError` so reconnects/shutdowns do not leak uncaught thread tracebacks.
 
 ### Debounce key
 
@@ -602,7 +608,7 @@ The following rules are actively checked and **must not be violated**:
 
 ## 10. Do not
 
-- Do not override `handle_inbound` unless the protocol genuinely streams partial updates (currently only WeCom). Use `_preprocess_inbound` / `_process_inbound` (see [§8](#streaming-channel-overrides)).
+- Do not override `handle_inbound` directly; override `_preprocess_inbound` or `_process_inbound` so shared receipt, filtering, and finalization stay intact (see [§8](#streaming-channel-overrides)).
 - Do not call `self.reply_*` / `self.push_*` from inside `_send_*` or any other subclass method.
 - Do not read `part.data` / `part.local_path` / `part.url` directly for outbound bytes — use `load_media_bytes()`.
 - Do not silently drop a media part when `data` / `local_path` is present; always emit a visible text marker.

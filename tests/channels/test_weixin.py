@@ -483,7 +483,10 @@ async def test_failed_thinking_light_placeholder_stays_before_the_answer() -> No
     send = _api(ch)
     ch._typing_once = AsyncMock(return_value=False)  # type: ignore[method-assign]
 
-    with patch("octop_gateway.channels.weixin.channel._PLACEHOLDER_WAIT_S", 0.01):
+    with (
+        patch("octop_gateway.channels.weixin.channel._PLACEHOLDER_WAIT_S", 0.01),
+        patch("octop_gateway.channels.weixin.channel._MIN_SEND_GAP_S", 0),
+    ):
         await ch._process_inbound(
             InboundMessage(
                 channel_id="weixin",
@@ -523,6 +526,36 @@ async def test_fast_answer_is_not_followed_by_placeholder() -> None:
 
     texts = [call.kwargs["text"] for call in send.await_args_list]
     assert texts == ["答案"]
+
+
+@pytest.mark.asyncio
+async def test_slow_answer_sends_placeholder_even_when_typing_works() -> None:
+    async def processor(_msg: InboundMessage):
+        await asyncio.sleep(0.05)
+        yield MessageEvent.delta("答案")
+        yield MessageEvent.completed()
+
+    ch = WeixinChannel(processor=processor, config=_make_config())
+    send = _api(ch)
+    ch._typing_once = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    with (
+        patch("octop_gateway.channels.weixin.channel._PLACEHOLDER_WAIT_S", 0.01),
+        patch("octop_gateway.channels.weixin.channel._MIN_SEND_GAP_S", 0),
+    ):
+        await ch._process_inbound(
+            InboundMessage(
+                channel_id="weixin",
+                channel_type="weixin",
+                channel_subject=_subject(),
+                content=[TextContent(text="hi")],
+            ),
+            _subject(),
+        )
+
+    texts = [call.kwargs["text"] for call in send.await_args_list]
+    assert texts[0] == "⏳ 思考中..."
+    assert texts[-1] == "答案"
 
 
 @pytest.mark.asyncio

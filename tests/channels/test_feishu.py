@@ -944,6 +944,16 @@ class TestFeishuChannelExtendedUnit:
         assert start_calls == []
         assert ch._ws_reconnecting_since is not None
 
+    def test_run_ws_thread_swallows_cancelled_error(self) -> None:
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        client = MagicMock()
+        client.start.side_effect = asyncio.CancelledError()
+        ch._ws_client = client
+
+        ch._run_ws_thread()
+
+        assert ch._ws_loop is None
+
     def test_init_preserves_custom_constraints(self) -> None:
         """Timeout/rate-limit constraints stay intact (display flags follow config)."""
         constraints = ChannelConstraints(
@@ -1003,3 +1013,45 @@ class TestFeishuChannelExtendedUnit:
 
         # Bot messages should be skipped
         assert len(enqueued) == 0
+
+
+def test_feishu_card_click_keeps_private_chat() -> None:
+    """A private chat id starts with oc_. The click must stay on that user."""
+    from octop_gateway.approval import ApprovalChoice, ApprovalPrompt, feishu_interactive_card
+    from octop_gateway.channels.feishu import _stamp_feishu_route
+
+    channel = FeishuChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    prompt = ApprovalPrompt(
+        "pend1",
+        "approval",
+        "需要确认这次操作",
+        "执行指令",
+        (ApprovalChoice("approve", "批准", "primary"),),
+        ack="已批准，继续执行…",
+    )
+    card = feishu_interactive_card(prompt)
+    subject = ChannelSubject(
+        subject_id="ou_user",
+        chat_type="p2p",
+        metadata={"chat_type": "p2p", "chat_id": "oc_private", "sender_id": "ou_user"},
+    )
+    _stamp_feishu_route(card, subject)
+    value = card["elements"][1]["actions"][0]["value"]
+    event = SimpleNamespace(
+        action=SimpleNamespace(value=value),
+        operator=SimpleNamespace(open_id="ou_user"),
+        context=SimpleNamespace(open_chat_id="oc_private"),
+    )
+    response = channel._on_card_action(SimpleNamespace(event=event))
+    assert queued[0]["chat_type"] == "p2p"
+    assert queued[0]["thread_id"] == "ou_user"
+    assert "/approve pend1" in str(queued[0]["content"])
+    assert response is not None
+    assert response.toast.content == "已批准，继续执行…"
+    assert response.card.type == "raw"
+    assert all(element.get("tag") != "action" for element in response.card.data["elements"])
+    again = channel._on_card_action(SimpleNamespace(event=event))
+    assert len(queued) == 1
+    assert again.card.type == "raw"

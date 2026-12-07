@@ -148,6 +148,53 @@ class FeishuConfig(ChannelConfig):
     required_credentials = ("app_id", "app_secret")
 
 
+def _stamp_feishu_route(card: dict[str, Any], subject: ChannelSubject) -> None:
+    """Remember which session sent the card so the click resumes that session."""
+    meta = subject.metadata or {}
+    chat_type = str(meta.get("chat_type") or ("group" if subject.chat_type == "group" else "p2p"))
+    if chat_type not in ("p2p", "group"):
+        chat_type = "group" if subject.chat_type == "group" else "p2p"
+    sender_id = str(meta.get("sender_id") or meta.get("to_handle") or subject.subject_id or "")
+    chat_id = str(meta.get("chat_id") or "")
+    for element in card.get("elements") or []:
+        if not isinstance(element, dict):
+            continue
+        actions = element.get("actions")
+        if not isinstance(actions, list):
+            continue
+        for action in actions:
+            value = action.get("value") if isinstance(action, dict) else None
+            if not isinstance(value, dict):
+                continue
+            value["octop_approval_chat_type"] = chat_type
+            value["octop_approval_sender_id"] = sender_id
+            value["octop_approval_chat_id"] = chat_id
+            value["octop_approval_subject_id"] = subject.subject_id
+
+
+def _feishu_card_response(toast: str, card: dict[str, Any] | None = None) -> Any:
+    """Ack the click and, when given, replace the card so the buttons are gone."""
+    try:
+        from lark_oapi.event.callback.model.p2_card_action_trigger import (
+            CallBackCard,
+            CallBackToast,
+            P2CardActionTriggerResponse,
+        )
+    except ImportError:
+        return None
+    response = P2CardActionTriggerResponse()
+    note = CallBackToast()
+    note.type = "info"
+    note.content = toast[:200]
+    response.toast = note
+    if card is not None:
+        updated = CallBackCard()
+        updated.type = "raw"
+        updated.data = card
+        response.card = updated
+    return response
+
+
 class FeishuChannel(BaseChannel):
     """Feishu/Lark messaging channel.
 
@@ -386,8 +433,79 @@ class FeishuChannel(BaseChannel):
             .register_p2_im_message_receive_v1(self._on_message_event)
             .register_p2_im_message_reaction_created_v1(self._on_reaction_event)
             .register_p2_im_message_reaction_deleted_v1(self._on_reaction_event)
+            .register_p2_card_action_trigger(self._on_card_action)
             .build()
         )
+
+    def _on_card_action(self, data: Any) -> Any:
+        """Turn a Feishu card click into a normal inbound message.
+
+        A private chat's ``open_chat_id`` also starts with ``oc_``. Using that
+        prefix as the group test routes the click to a different session, so
+        ``/approve`` cannot find the pending turn. The card stores the session
+        that sent it.
+        """
+        from octop_gateway.approval import ApprovalDecision
+
+        event = getattr(data, "event", None)
+        action = getattr(event, "action", None) if event is not None else None
+        value = getattr(action, "value", None) if action is not None else None
+        if isinstance(event, dict):
+            action = event.get("action") if isinstance(event.get("action"), dict) else {}
+            value = action.get("value") if isinstance(action, dict) else None
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = None
+        if not isinstance(value, dict):
+            return _feishu_card_response("")
+        request_id = str(value.get("octop_approval_request_id") or "").strip()
+        choice_id = str(value.get("octop_approval_choice_id") or "").strip()
+        decision = self.accept_approval_click(
+            request_id,
+            choice_id,
+            str(value.get("octop_approval_settled") or ""),
+        )
+        if not isinstance(decision, ApprovalDecision):
+            return _feishu_card_response("")
+        settled = self.replace_approval_card(decision, value)
+        card = settled if isinstance(settled, dict) else None
+        if not decision.first:
+            return _feishu_card_response(decision.label, card)
+        operator = getattr(event, "operator", None)
+        open_id = str(getattr(operator, "open_id", "") or "")
+        if isinstance(operator, dict):
+            open_id = str(operator.get("open_id") or open_id)
+        context = getattr(event, "context", None)
+        chat_id = str(value.get("octop_approval_chat_id") or getattr(context, "open_chat_id", "") or "")
+        if isinstance(context, dict):
+            chat_id = str(value.get("octop_approval_chat_id") or context.get("open_chat_id") or chat_id)
+        chat_type = str(value.get("octop_approval_chat_type") or "p2p")
+        if chat_type not in ("p2p", "group"):
+            chat_type = "p2p"
+        sender_id = open_id or str(value.get("octop_approval_sender_id") or "unknown")
+        subject_id = str(value.get("octop_approval_subject_id") or "")
+        payload: dict[str, Any] = {
+            "message_id": f"card:{request_id}:{choice_id}",
+            "message_type": "text",
+            "content": json.dumps({"text": decision.reply_text}, ensure_ascii=False),
+            "chat_id": chat_id or sender_id,
+            "chat_type": chat_type,
+            "sender": {"sender_id": sender_id, "sender_type": "user"},
+            "create_time": "",
+        }
+        if subject_id:
+            payload["thread_id"] = subject_id
+        if chat_type == "group" and self._bot_open_id:
+            payload["mentions"] = [{"open_id": self._bot_open_id, "key": "@_user_1", "name": "bot"}]
+        self.note_inbound()
+        if self._enqueue_callback:
+            self._enqueue_callback(payload)
+        else:
+            logger.warning("Feishu card action dropped; channel is not queued")
+        ack = value.get("octop_approval_reject_ack") if choice_id == "reject" else value.get("octop_approval_ack")
+        return _feishu_card_response(str(ack or decision.label), card)
 
     def _on_reaction_event(self, data: Any) -> None:
         """Ack a reaction event so Feishu stops retrying it."""
@@ -413,6 +531,8 @@ class FeishuChannel(BaseChannel):
         try:
             if self._ws_client:
                 self._ws_client.start()
+        except _asyncio.CancelledError:
+            logger.debug("Feishu WebSocket thread cancelled")
         except Exception:  # pylint: disable=broad-except
             # The SDK owns this thread boundary and does not publish an exception contract.
             logger.exception("Feishu WebSocket thread failed")
@@ -792,6 +912,34 @@ class FeishuChannel(BaseChannel):
         # prefer the chat/open id when backfilling the routing handle.
         alias_subject_fields(out, str(out.get("chat_id") or "") or subject.subject_id, "to_handle")
         return out
+
+    def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
+        from octop_gateway.approval import ApprovalPrompt, feishu_interactive_card
+
+        if not isinstance(prompt, ApprovalPrompt):
+            return None
+        card = feishu_interactive_card(prompt)
+        _stamp_feishu_route(card, subject)
+        return card
+
+    async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
+        if not isinstance(card, dict):
+            return False
+        content = json.dumps(card, ensure_ascii=False)
+        await self._deliver(subject, msg_type="interactive", content=content)
+        return True
+
+    def replace_approval_card(self, decision: object, source: object = None) -> object | None:
+        from octop_gateway.approval import ApprovalDecision, feishu_settled_card
+
+        if not isinstance(decision, ApprovalDecision):
+            return None
+        value = source if isinstance(source, dict) else {}
+        return feishu_settled_card(
+            str(value.get("octop_approval_title") or ""),
+            str(value.get("octop_approval_body") or ""),
+            decision.label,
+        )
 
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send a message to Feishu as a 'post' with markdown support.
