@@ -93,7 +93,9 @@ INTENT_FORUM_EVENT = 1 << 28
 INTENT_AUDIO_ACTION = 1 << 29
 INTENT_AT_MESSAGES = 1 << 30  # Public guild @bot messages
 
-_DEFAULT_INTENTS = INTENT_AT_MESSAGES | INTENT_GUILD_MEMBERS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C
+_DEFAULT_INTENTS = (
+    INTENT_AT_MESSAGES | INTENT_GUILD_MEMBERS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C | INTENT_INTERACTION
+)
 
 # Detect QQ @ markers before removing mentions confirmed to target this bot.
 _AT_MENTION_RE = re.compile(r"<@!?[^>]+>", re.IGNORECASE)
@@ -288,6 +290,29 @@ def _get_next_msg_seq(msg_id: str) -> int:
                     continue
                 del _msg_seq[k]
         return n
+
+
+_MARKDOWN_REJECT_CODES = {304036, 40034127}
+
+
+def _markdown_rejected(status: int, body: str) -> bool:
+    """QQ uses these codes when Markdown itself is unsupported."""
+    if status != 400:
+        return False
+    try:
+        code = json.loads(body).get("code")
+    except (TypeError, ValueError):
+        return False
+    return code in _MARKDOWN_REJECT_CODES
+
+
+def _without_passive_reply(payload: dict[str, Any]) -> dict[str, Any]:
+    """Drop a rejected passive reply so QQ accepts a proactive message."""
+    retry = dict(payload)
+    retry.pop("msg_id", None)
+    retry.pop("msg_seq", None)
+    retry.pop("message_reference", None)
+    return retry
 
 
 @dataclass
@@ -563,6 +588,173 @@ class QQChannel(BaseChannel):
         out.update(routed_meta)
         out.setdefault("msg_type", routed_type)
         return out
+
+    def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
+        from octop_gateway.approval import ApprovalPrompt, qq_keyboard
+
+        if not isinstance(prompt, ApprovalPrompt) or not prompt.choices:
+            return None
+        msg_type, _meta = self._resolve_send_routing(subject)
+        if msg_type in ("channel", "direct"):
+            return None
+        text = "\n".join(part for part in (prompt.title.strip(), prompt.body.strip()) if part)
+        return {
+            "content": "",
+            "msg_type": 2,
+            "markdown": {"content": text},
+            "keyboard": qq_keyboard(prompt),
+        }
+
+    async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
+        if not isinstance(card, dict):
+            return False
+        msg_type, meta = self._resolve_send_routing(subject)
+        if msg_type in ("channel", "direct"):
+            return False
+        payload = dict(card)
+        self._stamp_approval_route(payload, msg_type, meta, subject)
+        msg_id = meta.get("msg_id")
+        if msg_id:
+            payload["msg_id"] = msg_id
+            payload["msg_seq"] = _get_next_msg_seq(str(msg_id))
+        ok, _status, _body = await self._try_send_message(subject.subject_id, payload, msg_type, meta)
+        if not ok:
+            logger.warning("QQ keyboard approval failed; falling back to text")
+        return ok
+
+    @staticmethod
+    def _stamp_approval_route(
+        payload: dict[str, Any],
+        msg_type: str,
+        meta: dict[str, Any],
+        subject: ChannelSubject,
+    ) -> None:
+        """Keep the original reply route in the callback payload."""
+        keyboard = payload.get("keyboard")
+        content = keyboard.get("content") if isinstance(keyboard, dict) else None
+        rows = content.get("rows") if isinstance(content, dict) else None
+        if not isinstance(rows, list):
+            return
+        group_openid = str(meta.get("group_openid") or (subject.subject_id if msg_type == "group" else ""))
+        user_openid = str(meta.get("user_openid") or (subject.subject_id if msg_type == "c2c" else ""))
+        for row in rows:
+            buttons = row.get("buttons") if isinstance(row, dict) else None
+            if not isinstance(buttons, list):
+                continue
+            for button in buttons:
+                action = button.get("action") if isinstance(button, dict) else None
+                if not isinstance(action, dict):
+                    continue
+                raw_data = action.get("data")
+                try:
+                    button_data = json.loads(str(raw_data))
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(button_data, dict):
+                    continue
+                button_data["octop_chat_type"] = msg_type
+                if group_openid:
+                    button_data["octop_group_openid"] = group_openid
+                if user_openid:
+                    button_data["octop_user_openid"] = user_openid
+                reply_msg_id = str(meta.get("msg_id") or "")
+                if reply_msg_id:
+                    button_data["octop_msg_id"] = reply_msg_id
+                action["data"] = json.dumps(button_data, ensure_ascii=False)
+
+    async def _on_interaction(self, data: dict[str, Any]) -> None:
+        """Ack a button click and resume the turn as a normal message."""
+        from octop_gateway.approval import ApprovalDecision, choice_reply_text
+
+        interaction_id = str(data.get("id") or "").strip()
+        if interaction_id and self._is_duplicate(interaction_id):
+            return
+        raw_nested = data.get("data")
+        nested = raw_nested if isinstance(raw_nested, dict) else {}
+        raw_resolved = nested.get("resolved")
+        resolved = raw_resolved if isinstance(raw_resolved, dict) else {}
+        button_data = str(resolved.get("button_data") or "")
+        text = button_data
+        first = True
+        try:
+            parsed = json.loads(button_data) if button_data else None
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("choice_id"):
+            request_id = str(parsed.get("request_id") or "")
+            choice_id = str(parsed.get("choice_id") or "")
+            decision = self.accept_approval_click(request_id, choice_id, str(parsed.get("settled") or ""))
+            if isinstance(decision, ApprovalDecision):
+                text = decision.reply_text
+                first = decision.first
+            else:
+                text = choice_reply_text(request_id, choice_id)
+        if interaction_id:
+            await self._ack_interaction(interaction_id, code=0 if first else 3)
+        if not first or not text.strip():
+            return
+        scene = str(data.get("scene") or "")
+        chat_type = data.get("chat_type")
+        route_type = str(parsed.get("octop_chat_type") or "") if isinstance(parsed, dict) else ""
+        group_openid = str(
+            data.get("group_openid")
+            or data.get("group_id")
+            or (parsed.get("octop_group_openid") if isinstance(parsed, dict) else "")
+            or ""
+        )
+        user_openid = str(
+            data.get("user_openid")
+            or data.get("openid")
+            or (parsed.get("octop_user_openid") if isinstance(parsed, dict) else "")
+            or ""
+        )
+        is_group = (
+            scene == "group"
+            or chat_type == 1
+            or str(chat_type).lower() == "group"
+            or route_type == "group"
+            or bool(group_openid)
+        )
+        # The interaction id is not a QQ message id. Reuse the user message
+        # that opened the approval, or send the continuation proactively.
+        reply_msg_id = str(parsed.get("octop_msg_id") or "") if isinstance(parsed, dict) else ""
+        if is_group:
+            event_type = "GROUP_AT_MESSAGE_CREATE"
+            sender = str(data.get("group_member_openid") or user_openid)
+            body = {
+                "id": reply_msg_id,
+                "content": text,
+                "group_openid": group_openid,
+                "author": {"member_openid": sender},
+            }
+        else:
+            event_type = "C2C_MESSAGE_CREATE"
+            sender = user_openid
+            body = {
+                "id": reply_msg_id,
+                "content": text,
+                "user_openid": sender,
+                "author": {"user_openid": sender, "id": sender},
+            }
+        self.note_inbound()
+        self.enqueue({"t": event_type, "d": body})
+
+    async def _ack_interaction(self, interaction_id: str, *, code: int = 0) -> None:
+        """Tell QQ the button click was received, or the client keeps loading.
+
+        ``code`` 3 means the card was already used, so QQ shows a duplicate notice.
+        """
+        url = f"{self._api_base}/interactions/{interaction_id}"
+        try:
+            http = await self._ensure_http()
+            headers = await self._fresh_auth_headers()
+            headers["Content-Type"] = "application/json"
+            async with http.put(url, headers=headers, json={"code": code}) as resp:
+                if resp.status not in (200, 204):
+                    body = await resp.text()
+                    logger.warning("QQ interaction ack failed: %s %s", resp.status, body[:200])
+        except Exception:
+            logger.exception("QQ interaction ack failed: %s", interaction_id)
 
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send a plain text message to the specified destination.
@@ -1590,8 +1782,8 @@ class QQChannel(BaseChannel):
             "MESSAGE_CREATE",
         }
 
-        if event_type not in message_events:
-            logger.debug("QQChannel ignoring event: %s", event_type)
+        if event_type == "INTERACTION_CREATE":
+            await self._on_interaction(data)
             return
 
         # Log raw payload for debugging C2C messages
@@ -1721,6 +1913,9 @@ class QQChannel(BaseChannel):
 
         try:
             status, body = await self._post_with_quote_fallback(url, payload)
+            if status not in (200, 201, 202, 204) and payload.get("msg_id") and not _markdown_rejected(status, body):
+                logger.info("QQ passive reply rejected; retrying proactive send")
+                status, body = await self._post_with_quote_fallback(url, _without_passive_reply(payload))
             if status not in (200, 201, 202, 204):
                 logger.error(
                     "QQChannel send failed: status=%d url=%s payload_keys=%s body=%s",
@@ -1758,6 +1953,9 @@ class QQChannel(BaseChannel):
 
         try:
             status, body = await self._post_with_quote_fallback(url, payload)
+            if status not in (200, 201, 202, 204) and payload.get("msg_id") and not _markdown_rejected(status, body):
+                logger.info("QQ passive reply rejected; retrying proactive send")
+                status, body = await self._post_with_quote_fallback(url, _without_passive_reply(payload))
             if status in (200, 201, 202, 204):
                 self._remember_reference(meta, body)
                 logger.debug("QQChannel message sent (try): endpoint=%s resp=%s", endpoint, body[:200])

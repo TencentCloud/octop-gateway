@@ -963,6 +963,50 @@ class TestQQMsgSeq:
         assert payload["msg_id"] == "test123"
 
     @pytest.mark.asyncio
+    async def test_rejected_passive_reply_is_resent_proactively(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        captured_payloads: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            async def text(self) -> str:
+                return '{"code":40034014}' if self.status == 400 else '{"id":"ok"}'
+
+            async def __aenter__(self) -> _FakeResp:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        calls = 0
+
+        class _FakeSession:
+            def post(self, url: str, **kw: object) -> _FakeResp:
+                del url
+                nonlocal calls
+                calls += 1
+                payload = kw.get("json")
+                assert isinstance(payload, dict)
+                captured_payloads.append(payload)
+                return _FakeResp(400 if calls == 1 else 200)
+
+            @property
+            def closed(self) -> bool:
+                return False
+
+        ch._http = _FakeSession()  # type: ignore[assignment]
+        ch._access_token = "fake_token"
+        ch._token_expires_at = 9999999999.0
+        ch._token_refresh_at = 9999999999.0
+        meta = {"msg_type": "c2c", "msg_id": "not-a-qq-message", "user_openid": "user_open_1"}
+        await ch._send_text(_qq_subject("user_open_1", **meta), "continued")
+        assert captured_payloads[0]["msg_id"] == "not-a-qq-message"
+        assert "msg_id" not in captured_payloads[1]
+        assert captured_payloads[1]["markdown"]["content"] == "continued"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("msg_type", "metadata_key", "subject_id"),
         [
@@ -1920,3 +1964,73 @@ class TestQQMediaFetchIntegrity:
 
         with pytest.raises(ValueError, match="non-public IP"):
             await _ensure_safe_media_url("https://rebind.example/img.png", resolve_dns=True)
+
+
+@pytest.mark.asyncio
+async def test_qq_button_click_becomes_approve() -> None:
+    from octop_gateway.channels.qq.channel import INTENT_INTERACTION
+
+    assert _DEFAULT_INTENTS & INTENT_INTERACTION
+    channel = QQChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+
+    acked: list[int] = []
+
+    async def _ack(interaction_id: str, *, code: int = 0) -> None:
+        del interaction_id
+        acked.append(code)
+
+    channel._ack_interaction = _ack  # type: ignore[method-assign]
+    click = {
+        "id": "inter-1",
+        "scene": "c2c",
+        "user_openid": "openid-user",
+        "data": {"resolved": {"button_data": '{"request_id": "pend1", "choice_id": "approve"}'}},
+    }
+    await channel._on_interaction(click)
+    assert queued[0]["t"] == "C2C_MESSAGE_CREATE"
+    assert queued[0]["d"]["content"] == "/approve pend1"
+    assert queued[0]["d"]["id"] == ""
+    assert queued[0]["d"]["user_openid"] == "openid-user"
+    assert acked == [0]
+    click["id"] = "inter-2"
+    await channel._on_interaction(click)
+    assert len(queued) == 1
+    assert acked == [0, 3]
+
+
+@pytest.mark.asyncio
+async def test_qq_group_button_click_preserves_route() -> None:
+    channel = QQChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+
+    async def _ack(interaction_id: str, *, code: int = 0) -> None:
+        del interaction_id, code
+
+    channel._ack_interaction = _ack  # type: ignore[method-assign]
+    click = {
+        "id": "group-inter-1",
+        "data": {
+            "resolved": {
+                "button_data": json.dumps(
+                    {
+                        "request_id": "group-pend1",
+                        "choice_id": "approve",
+                        "octop_chat_type": "group",
+                        "octop_group_openid": "group-openid",
+                        "octop_user_openid": "member-openid",
+                        "octop_msg_id": "user-msg-1",
+                    }
+                )
+            }
+        },
+    }
+    await channel._on_interaction(click)
+
+    assert queued[0]["t"] == "GROUP_AT_MESSAGE_CREATE"
+    body = queued[0]["d"]
+    assert body["id"] == "user-msg-1"
+    assert body["group_openid"] == "group-openid"
+    assert body["author"]["member_openid"] == "member-openid"

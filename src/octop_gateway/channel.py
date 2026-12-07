@@ -266,6 +266,8 @@ class BaseChannel(ABC):
       - fetch_remote_media() — add platform-specific auth headers for downloads
       - get_debounce_key() / merge_messages() — batching customization
       - push_message() — proactive bot-initiated messages
+      - approval_card() / send_approval_card() / replace_approval_card() — native approval buttons;
+        leave them unimplemented and request_approval() sends plain text
     """
 
     channel_type: str = "base"
@@ -314,6 +316,9 @@ class BaseChannel(ABC):
         self.last_reconnect_at: float | None = None
         self.dropped_duplicate = 0
         self.dropped_stale = 0
+        from octop_gateway.approval import SettledRequests
+
+        self._approval_settled = SettledRequests()
 
     def note_inbound(self) -> None:
         """Record that a user message was accepted for processing."""
@@ -1352,6 +1357,47 @@ class BaseChannel(ABC):
             return
         text = tool_hint_message(event.metadata, self._constraints, phase="start")
         await self._rate_limited_send(subject, text)
+
+    def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
+        """Native card for this prompt. ``None`` means the channel has no card."""
+        del subject, prompt
+        return None
+
+    async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
+        """Deliver :meth:`approval_card`. Return false to send the text form instead."""
+        del subject, card
+        return False
+
+    def replace_approval_card(self, decision: object, source: object = None) -> object | None:
+        """Card that replaces the buttons after a click. ``None`` leaves the platform UI."""
+        del decision, source
+        return None
+
+    def accept_approval_click(self, request_id: str, choice_id: str, explicit: str = "") -> object | None:
+        """Accept the first click on a card. A repeat returns ``first`` false."""
+        from octop_gateway.approval import accept_click
+
+        return accept_click(self._approval_settled, request_id, choice_id, explicit)
+
+    async def request_approval(self, subject: ChannelSubject, prompt: object) -> None:
+        """Push a human-in-the-loop prompt.
+
+        A channel that can show buttons implements :meth:`approval_card` and
+        :meth:`send_approval_card`. Any other channel, and a failed card send,
+        gets the plain-text form.
+        """
+        from octop_gateway.approval import ApprovalPrompt, approval_fallback_text
+
+        if not isinstance(prompt, ApprovalPrompt):
+            raise TypeError("request_approval expects ApprovalPrompt")
+        card = self.approval_card(subject, prompt) if prompt.choices else None
+        if card is not None:
+            try:
+                if await self.send_approval_card(subject, card):
+                    return
+            except Exception:
+                logger.exception("%s approval card failed; falling back to text", self.channel_type)
+        await self.push_text(subject, approval_fallback_text(prompt))
 
     async def _on_tool_end(self, subject: ChannelSubject, event: MessageEvent) -> None:
         """Handle TOOL_END event. Sends a brief completion notice.
