@@ -163,8 +163,6 @@ _TYPING_REACTIONS_MAX = 500
 
 
 _CARDKIT_ANSWER_ID = "answer"
-_CARDKIT_STATUS_ID = "status"
-_CARDKIT_PLACEHOLDER = "\u200b"
 _CARDKIT_STREAM_CONFIG: dict[str, Any] = {
     "print_frequency_ms": {"default": 20, "android": 20, "ios": 20, "pc": 20},
     "print_step": {"default": 6, "android": 6, "ios": 6, "pc": 6},
@@ -247,8 +245,17 @@ def _cardkit_text(text: str, *, limit: int = 100000) -> str:
     """CardKit element content must be 1..100000 characters."""
     cleaned = text.strip()
     if not cleaned:
-        return _CARDKIT_PLACEHOLDER
+        return "生成中…"
     return cleaned[:limit]
+
+
+def _cardkit_display_content(answer: str, status: str = "") -> str:
+    """Keep transient tool status in the answer element without a blank row."""
+    answer_text = _normalize_feishu_markdown(answer) if answer else ""
+    status_text = status.strip()
+    if answer_text and status_text:
+        return _cardkit_text(f"{answer_text}\n\n{status_text}")
+    return _cardkit_text(status_text or answer_text)
 
 
 def _build_cardkit_stream_card(body_text: str, *, status_text: str = "") -> dict[str, Any]:
@@ -270,13 +277,7 @@ def _build_cardkit_stream_card(body_text: str, *, status_text: str = "") -> dict
                 {
                     "tag": "markdown",
                     "element_id": _CARDKIT_ANSWER_ID,
-                    "content": _cardkit_text(_normalize_feishu_markdown(body_text) if body_text else ""),
-                },
-                {
-                    "tag": "markdown",
-                    "element_id": _CARDKIT_STATUS_ID,
-                    "content": _cardkit_text(status_text, limit=200),
-                    "text_size": "notation",
+                    "content": _cardkit_display_content(body_text, status_text),
                 },
             ]
         },
@@ -1316,10 +1317,9 @@ class FeishuChannel(BaseChannel):
         self._mark_receipt_delivered()
         state.card_id = card_id
         state.message_id = msg_id
-        state.pushed_answer = _cardkit_text(_normalize_feishu_markdown(answer) if answer else "")
-        state.pushed_status = _cardkit_text(status, limit=200)
-        state.desired_answer = state.pushed_answer
-        state.desired_status = state.pushed_status
+        state.pushed_answer = _cardkit_display_content(answer, status)
+        state.desired_answer = _normalize_feishu_markdown(answer) if answer else ""
+        state.desired_status = status.strip()
         return True
 
     def _kick_cardkit_pump(self, state: _ActiveFeishuStream) -> None:
@@ -1355,13 +1355,11 @@ class FeishuChannel(BaseChannel):
             state.dirty = False
             answer = state.desired_answer
             status = state.desired_status
-            if answer and answer != state.pushed_answer:
-                if not await self._put_cardkit_element(state, _CARDKIT_ANSWER_ID, answer):
+            display_content = _cardkit_display_content(answer, status)
+            if display_content != state.pushed_answer:
+                if not await self._put_cardkit_element(state, _CARDKIT_ANSWER_ID, display_content):
                     return
-                state.pushed_answer = answer
-            if status and status != state.pushed_status:
-                if not await self._put_cardkit_element(state, _CARDKIT_STATUS_ID, status):
-                    return
+                state.pushed_answer = display_content
                 state.pushed_status = status
 
     async def _shutdown_cardkit_stream(self, state: _ActiveFeishuStream, final_text: str) -> None:
@@ -1370,8 +1368,8 @@ class FeishuChannel(BaseChannel):
             return
         normalized = _normalize_feishu_markdown(final_text) if final_text else ""
         if normalized:
-            state.desired_answer = _cardkit_text(normalized)
-        state.desired_status = _CARDKIT_PLACEHOLDER
+            state.desired_answer = normalized
+        state.desired_status = ""
         state.dirty = True
         pump = state.pump
         if pump is not None and not pump.done():

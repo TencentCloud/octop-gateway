@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### 新增
 
 - 飞书通道默认使用卡片实体流式更新（CardKit `streaming_mode`）。正文只更新 `answer` 组件，打字由客户端本地完成，模型输出不再等待整卡 PATCH；卡片实体不可用时回退到消息卡片 PATCH，再失败则回退到 `post`。回合结束关闭流式模式，并清除用户消息上的 `Typing` 表情回应。
+- 飞书流式卡片将工具状态合并到正文组件，不再保留空的状态组件，避免最终 Markdown 回复下方出现额外空行。
 - 钉钉通道支持官方 AI Markdown 流式卡片（`AIMarkdownCardInstance` / `PUT /v1.0/card/streaming`）原地流式输出与无权限自动回退，新增 `approval_card_template_id` 原生卡片按钮回调支持，并在 `sessionWebhook` 过期或失败时自动回退至单聊/群聊 OpenAPI。
 - 企业微信与 QQ 通道优化长任务与超长文本体验：企业微信主动推送路径合并工具进度提示并自动切分超 4KB Markdown；QQ 支持围栏感知的超长消息自动分片与群聊慢响应超时占位提示。
 
