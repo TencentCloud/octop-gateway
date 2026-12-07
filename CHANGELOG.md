@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 通道配置按声明的类型转换，控制台传入的字符串不再穿透到传输层。MQTT 的 `port`、`qos` 由字符串 `"1883"` 变为整数，`paho` 不再抛 `TypeError: '<=' not supported between instances of 'str' and 'int'`；无法转换的值会给出带字段名的明确报错。
+
 ## [1.0.6] - 2026-12-03
 
 ### 修复
