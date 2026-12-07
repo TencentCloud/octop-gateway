@@ -137,6 +137,24 @@ class WeComChannel(BaseChannel):
             self._seen_messages.popitem(last=False)
         return False
 
+    def _note_inbound_frame(
+        self,
+        frame: object,
+        *,
+        chat_id: str = "",
+        subject_ids: tuple[str, ...] = (),
+    ) -> None:
+        key = _stream_key(frame)
+        self._open_streams[key] = {
+            "stream_id": "",
+            "content": "",
+            "frame": frame,
+            "chat_id": chat_id,
+        }
+        for subject_id in subject_ids:
+            if subject_id:
+                self._open_stream_by_subject[subject_id] = key
+
     def _note_stream(
         self,
         frame: object,
@@ -150,10 +168,13 @@ class WeComChannel(BaseChannel):
         if finish:
             self._mark_stream_closed(key)
             return
+        existing = self._open_streams.get(key)
+        chat_id = str(existing.get("chat_id") or "") if existing else ""
         self._open_streams[key] = {
             "stream_id": stream_id,
             "content": content,
             "frame": frame,
+            "chat_id": chat_id,
         }
         for subject_id in subject_ids:
             if subject_id:
@@ -373,43 +394,51 @@ class WeComChannel(BaseChannel):
             await self._stop_stream_drain(key)
             open_stream = self._open_streams.get(key) or open_stream
             stream_frame = open_stream.get("frame") or frame
-            if stream_frame is not None:
-                # The bubble is still breathing. One combined reply finishes
-                # that stream and attaches the card. A later template-card
-                # reply on the same req_id leaves the animation running.
+            stream_id = str(open_stream.get("stream_id") or "")
+            if stream_frame is not None and stream_id:
+                # WeCom WebSocket ``aibot_respond_msg`` does not support
+                # ``stream_with_template_card``: finish the open stream first,
+                # then push the template card via ``aibot_send_msg``.
                 content = open_stream.get("content") or " "
-                stream_id = open_stream["stream_id"]
-                send_with_card = getattr(client, "reply_stream_with_card", None)
-                if callable(send_with_card):
-                    await send_with_card(
-                        stream_frame,
-                        stream_id,
-                        content,
-                        True,
-                        template_card=card,
-                    )
-                else:
-                    await client.reply_stream(
-                        frame=stream_frame,
-                        stream_id=stream_id,
-                        content=content,
-                        finish=True,
-                    )
-                    chat_id = meta.get("chat_id") or subject.subject_id
-                    if chat_id:
-                        await client.send_message(
-                            chat_id,
-                            {"msgtype": "template_card", "template_card": card},
-                        )
+                await client.reply_stream(
+                    frame=stream_frame,
+                    stream_id=stream_id,
+                    content=content,
+                    finish=True,
+                )
                 self._mark_stream_closed(key)
+                chat_id = meta.get("chat_id") or str(open_stream.get("chat_id") or "") or subject.subject_id
+                if not chat_id:
+                    return False
+                self._mark_receipt_attempted()
+                await client.send_message(
+                    chat_id,
+                    {"msgtype": "template_card", "template_card": card},
+                )
+                self._mark_receipt_delivered()
+                logger.info("WeComChannel sent approval card via send_message: chat_id=%s", str(chat_id)[:16])
+                return True
+            if stream_frame is not None:
+                self._mark_receipt_attempted()
+                await client.reply_template_card(stream_frame, card)
+                self._mark_receipt_delivered()
+                self._mark_stream_closed(key)
+                logger.info("WeComChannel sent approval card via reply_template_card")
                 return True
         if frame:
+            self._mark_receipt_attempted()
             await client.reply_template_card(frame, card)
+            self._mark_receipt_delivered()
+            self._mark_stream_closed(_stream_key(frame))
+            logger.info("WeComChannel sent approval card via reply_template_card")
             return True
         chat_id = meta.get("chat_id") or subject.subject_id
         if not chat_id:
             return False
+        self._mark_receipt_attempted()
         await client.send_message(chat_id, {"msgtype": "template_card", "template_card": card})
+        self._mark_receipt_delivered()
+        logger.info("WeComChannel sent approval card via send_message: chat_id=%s", str(chat_id)[:16])
         return True
 
     def replace_approval_card(self, decision: object, source: object = None) -> object | None:
@@ -568,10 +597,24 @@ class WeComChannel(BaseChannel):
         if not ws_client or not frame:
             return await super()._process_inbound(message, subject)
 
-        self._stream_holds.discard(_stream_key(frame))
+        stream_key = _stream_key(frame)
+        self._release_stream(stream_key)
+        self._note_inbound_frame(
+            frame,
+            chat_id=subject.subject_id,
+            subject_ids=(
+                subject.subject_id,
+                str(meta.get("chat_id") or ""),
+                str(meta.get("sender_id") or ""),
+            ),
+        )
 
         # One rate-limit slot for the whole stream reply.
-        await self._acquire_rate_slot()
+        try:
+            await self._acquire_rate_slot()
+        except BaseException:
+            self._release_stream(stream_key)
+            raise
 
         from wecom_aibot_sdk import generate_req_id
 
@@ -641,6 +684,8 @@ class WeComChannel(BaseChannel):
             nonlocal pending_content, pending_finish, drain_task
             if stream_error is not None:
                 raise stream_error
+            if stream_key in self._stream_holds or stream_key in self._closed_streams:
+                return
             if not finish and drain_task is None and last_sent_at == 0.0:
                 await _send_stream_now(content, finish=False)
                 return
@@ -648,7 +693,7 @@ class WeComChannel(BaseChannel):
             pending_finish = finish
             if drain_task is None or drain_task.done():
                 drain_task = asyncio.create_task(_drain_stream(), name="wecom-stream-drain")
-                self._stream_drains[_stream_key(frame)] = drain_task
+                self._stream_drains[stream_key] = drain_task
             if finish:
                 await drain_task
                 if stream_error is not None:
@@ -689,7 +734,12 @@ class WeComChannel(BaseChannel):
                     [first_task],
                     timeout=self._constraints.reply_timeout * 0.8,
                 )
-                if not done and not self._has_outbound_text_filter():
+                if (
+                    not done
+                    and not self._has_outbound_text_filter()
+                    and stream_key not in self._closed_streams
+                    and stream_key not in self._stream_holds
+                ):
                     # Timeout fired — stream a placeholder, then keep waiting.
                     placeholder = self._constraints.placeholder_text
                     if placeholder:
@@ -703,6 +753,7 @@ class WeComChannel(BaseChannel):
                 except StopAsyncIteration:
                     # Processor produced no events at all — nothing to stream.
                     await close_event_stream(iterator)
+                    self._release_stream(stream_key)
                     return False
             except BaseException:
                 if not first_task.done():
@@ -710,6 +761,7 @@ class WeComChannel(BaseChannel):
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await first_task
                 await close_event_stream(iterator)
+                self._release_stream(stream_key)
                 raise
 
         async def _events() -> Any:
@@ -768,7 +820,7 @@ class WeComChannel(BaseChannel):
                                 added = True
                     if added and not filter_failed:
                         full_text = "".join(filtered_content_parts)
-                        if full_text:
+                        if full_text.strip():
                             await _send_stream(full_text, finish=False)
 
                 elif event.type == MessageEventType.TOOL_START:
@@ -825,7 +877,6 @@ class WeComChannel(BaseChannel):
         except Exception:  # pylint: disable=broad-except
             # The processor and SDK stream are independent extension boundaries.
             logger.exception("WeComChannel streaming error")
-            stream_key = _stream_key(frame)
             if stream_key not in self._closed_streams:
                 error_text = self._constraints.placeholder_text or "An unexpected error occurred."
                 filtered_err = self._filter_outbound_text(error_text, clean=True)
@@ -835,6 +886,9 @@ class WeComChannel(BaseChannel):
                     await _send_stream(last_sent_content, finish=True)
             self._release_stream(stream_key)
             return False
+        except BaseException:
+            self._release_stream(stream_key)
+            raise
 
         finally:
             if drain_task is not None and not drain_task.done():

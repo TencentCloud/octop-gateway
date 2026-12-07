@@ -468,6 +468,7 @@ class QQChannel(BaseChannel):
         self._markdown_unsupported: set[str] = set()
         self._sent_references: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._active_c2c_stream: StreamSession | None = None
+        self._active_c2c_subjects: dict[str, ChannelSubject] = {}
 
     def _default_constraints(self) -> ChannelConstraints:
         return ChannelConstraints(
@@ -608,11 +609,12 @@ class QQChannel(BaseChannel):
     async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
         if not isinstance(card, dict):
             return False
-        msg_type, meta = self._resolve_send_routing(subject)
+        route_subject = self._active_c2c_subjects.get(subject.subject_id, subject)
+        msg_type, meta = self._resolve_send_routing(route_subject)
         if msg_type in ("channel", "direct"):
             return False
         payload = dict(card)
-        self._stamp_approval_route(payload, msg_type, meta, subject)
+        self._stamp_approval_route(payload, msg_type, meta, route_subject)
         msg_id = meta.get("msg_id")
         if msg_id:
             payload["msg_id"] = msg_id
@@ -950,6 +952,7 @@ class QQChannel(BaseChannel):
         _, meta = self._resolve_send_routing(subject)
         user_id = str(meta.get("user_openid") or subject.subject_id)
         inbound_msg_id = str(meta.get("msg_id") or "")
+        self._active_c2c_subjects[user_id] = subject
 
         async def _send_frame(frame: StreamFrame) -> str | None:
             self._mark_receipt_attempted()
@@ -1191,6 +1194,8 @@ class QQChannel(BaseChannel):
             typing_until_visible.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await typing_until_visible
+            if self._active_c2c_subjects.get(user_id) is subject:
+                self._active_c2c_subjects.pop(user_id, None)
             if self._active_c2c_stream is session:
                 self._active_c2c_stream = None
             if not session.closing:

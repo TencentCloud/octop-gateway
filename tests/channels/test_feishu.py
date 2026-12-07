@@ -1046,7 +1046,10 @@ def test_feishu_card_click_keeps_private_chat() -> None:
     )
     response = channel._on_card_action(SimpleNamespace(event=event))
     assert queued[0]["chat_type"] == "p2p"
-    assert queued[0]["thread_id"] == "ou_user"
+    assert "thread_id" not in queued[0]
+    inbound = channel.parse_inbound(queued[0])
+    assert inbound.channel_subject is not None
+    assert inbound.channel_subject.subject_id == "ou_user"
     assert "/approve pend1" in str(queued[0]["content"])
     assert response is not None
     assert response.toast.content == "已批准，继续执行…"
@@ -1055,3 +1058,54 @@ def test_feishu_card_click_keeps_private_chat() -> None:
     again = channel._on_card_action(SimpleNamespace(event=event))
     assert len(queued) == 1
     assert again.card.type == "raw"
+
+
+@pytest.mark.asyncio
+async def test_feishu_card_click_in_topic_replies_to_card_message_not_synthetic_id() -> None:
+    """Topic card clicks must reply to open_message_id, never to card:<req>:<choice>."""
+    from octop_gateway.approval import ApprovalChoice, ApprovalPrompt, feishu_interactive_card
+    from octop_gateway.channels.feishu import _stamp_feishu_route
+
+    channel = FeishuChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    prompt = ApprovalPrompt(
+        "pend-topic",
+        "approval",
+        "需要确认这次操作",
+        "执行指令",
+        (ApprovalChoice("approve", "批准", "primary"),),
+    )
+    card = feishu_interactive_card(prompt)
+    subject = ChannelSubject(
+        subject_id="omt_topic_1",
+        chat_type="group",
+        metadata={
+            "chat_type": "group",
+            "chat_id": "oc_group_1",
+            "sender_id": "ou_user",
+            "thread_id": "omt_topic_1",
+        },
+    )
+    _stamp_feishu_route(card, subject)
+    value = card["elements"][1]["actions"][0]["value"]
+    event = SimpleNamespace(
+        action=SimpleNamespace(value=value),
+        operator=SimpleNamespace(open_id="ou_user"),
+        context=SimpleNamespace(open_chat_id="oc_group_1", open_message_id="om_card_real"),
+    )
+    channel._on_card_action(SimpleNamespace(event=event))
+    inbound = channel.parse_inbound(queued[0])
+    assert inbound.channel_subject is not None
+    assert inbound.channel_subject.subject_id == "omt_topic_1"
+
+    reply_calls: list[str] = []
+
+    async def _fake_reply(message_id: str, *, msg_type: str, content: str) -> dict[str, int]:
+        del msg_type, content
+        reply_calls.append(message_id)
+        return {"code": 0}
+
+    channel._reply_message = _fake_reply  # type: ignore[method-assign]
+    await channel._send_text(inbound.channel_subject, "resumed answer")
+    assert reply_calls == ["om_card_real"]

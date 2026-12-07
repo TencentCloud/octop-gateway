@@ -156,6 +156,9 @@ def _stamp_feishu_route(card: dict[str, Any], subject: ChannelSubject) -> None:
         chat_type = "group" if subject.chat_type == "group" else "p2p"
     sender_id = str(meta.get("sender_id") or meta.get("to_handle") or subject.subject_id or "")
     chat_id = str(meta.get("chat_id") or "")
+    thread_id = str(meta.get("thread_id") or "")
+    if not thread_id and subject.subject_id.startswith("omt_"):
+        thread_id = subject.subject_id
     for element in card.get("elements") or []:
         if not isinstance(element, dict):
             continue
@@ -170,6 +173,7 @@ def _stamp_feishu_route(card: dict[str, Any], subject: ChannelSubject) -> None:
             value["octop_approval_sender_id"] = sender_id
             value["octop_approval_chat_id"] = chat_id
             value["octop_approval_subject_id"] = subject.subject_id
+            value["octop_approval_thread_id"] = thread_id
 
 
 def _feishu_card_response(toast: str, card: dict[str, Any] | None = None) -> Any:
@@ -479,13 +483,20 @@ class FeishuChannel(BaseChannel):
             open_id = str(operator.get("open_id") or open_id)
         context = getattr(event, "context", None)
         chat_id = str(value.get("octop_approval_chat_id") or getattr(context, "open_chat_id", "") or "")
+        open_message_id = str(getattr(context, "open_message_id", "") or "")
         if isinstance(context, dict):
             chat_id = str(value.get("octop_approval_chat_id") or context.get("open_chat_id") or chat_id)
+            open_message_id = str(context.get("open_message_id") or open_message_id)
         chat_type = str(value.get("octop_approval_chat_type") or "p2p")
         if chat_type not in ("p2p", "group"):
             chat_type = "p2p"
         sender_id = open_id or str(value.get("octop_approval_sender_id") or "unknown")
         subject_id = str(value.get("octop_approval_subject_id") or "")
+        raw_thread_id = value.get("octop_approval_thread_id")
+        if isinstance(raw_thread_id, str):
+            thread_id = raw_thread_id
+        else:
+            thread_id = subject_id if subject_id.startswith("omt_") else ""
         payload: dict[str, Any] = {
             "message_id": f"card:{request_id}:{choice_id}",
             "message_type": "text",
@@ -495,8 +506,10 @@ class FeishuChannel(BaseChannel):
             "sender": {"sender_id": sender_id, "sender_type": "user"},
             "create_time": "",
         }
-        if subject_id:
-            payload["thread_id"] = subject_id
+        if thread_id:
+            payload["thread_id"] = thread_id
+        if open_message_id:
+            payload["parent_id"] = open_message_id
         if chat_type == "group" and self._bot_open_id:
             payload["mentions"] = [{"open_id": self._bot_open_id, "key": "@_user_1", "name": "bot"}]
         self.note_inbound()
@@ -1042,7 +1055,8 @@ class FeishuChannel(BaseChannel):
         """
         meta = subject.metadata or {}
         thread_id = str(meta.get("thread_id") or "")
-        reply_to = str(meta.get("message_id") or "")
+        raw_msg_id = str(meta.get("message_id") or "")
+        reply_to = raw_msg_id if not raw_msg_id.startswith("card:") else str(meta.get("reply_to_message_id") or "")
 
         if thread_id and reply_to:
             data = await self._reply_message(reply_to, msg_type=msg_type, content=content)

@@ -2001,6 +2001,32 @@ async def test_qq_button_click_becomes_approve() -> None:
 
 
 @pytest.mark.asyncio
+async def test_qq_approval_card_keeps_active_stream_route() -> None:
+    channel = QQChannel(processor=_noop_processor, config=_make_config())
+    subject = _qq_subject("openid-user", msg_type="c2c", user_openid="openid-user", msg_id="user-msg-1")
+    channel._active_c2c_subjects["openid-user"] = subject
+    channel._try_send_message = AsyncMock(return_value=(True, 200, ""))  # type: ignore[method-assign]
+
+    sent = await channel.send_approval_card(
+        ChannelSubject(subject_id="openid-user"),
+        {
+            "keyboard": {
+                "content": {
+                    "rows": [
+                        {"buttons": [{"action": {"data": json.dumps({"request_id": "pend1", "choice_id": "approve"})}}]}
+                    ]
+                }
+            }
+        },
+    )
+
+    assert sent is True
+    payload = channel._try_send_message.await_args.args[1]  # type: ignore[attr-defined]
+    button_data = json.loads(payload["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["data"])
+    assert button_data["octop_msg_id"] == "user-msg-1"
+
+
+@pytest.mark.asyncio
 async def test_qq_group_button_click_preserves_route() -> None:
     channel = QQChannel(processor=_noop_processor, config=_make_config())
     queued: list[dict[str, object]] = []
