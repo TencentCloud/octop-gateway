@@ -139,9 +139,9 @@ class FeishuConfig(ChannelConfig):
         encrypt_key: Event encryption key (for HTTP event callbacks).
         channel_id: Optional explicit channel ID; auto-generated UUID if omitted.
         tenant_id: Optional tenant identifier for multi-tenant deployments.
-        streaming_mode: Outbound streaming strategy ('card' for in-place interactive
-            card updates via PATCH, 'off' for buffered post replies).
-        stream_update_interval: Minimum seconds between card PATCH calls.
+        streaming_mode: Outbound streaming strategy ('card' for CardKit element
+            streaming, 'off' for buffered post replies).
+        stream_update_interval: Minimum seconds between CardKit content pushes.
         max_card_length: Max characters per interactive card before splitting.
     """
 
@@ -153,7 +153,7 @@ class FeishuConfig(ChannelConfig):
     # Empty uses OCTOP_FEISHU_DEDUP_DB. When that is also empty, dedup stays in memory.
     dedup_db_path: str = ""
     streaming_mode: str = "card"
-    stream_update_interval: float = 0.5
+    stream_update_interval: float = 0.2
     max_card_length: int = 24000
 
     required_credentials = ("app_id", "app_secret")
@@ -162,14 +162,34 @@ class FeishuConfig(ChannelConfig):
 _TYPING_REACTIONS_MAX = 500
 
 
+_CARDKIT_ANSWER_ID = "answer"
+_CARDKIT_STATUS_ID = "status"
+_CARDKIT_PLACEHOLDER = "\u200b"
+_CARDKIT_STREAM_CONFIG: dict[str, Any] = {
+    "print_frequency_ms": {"default": 20, "android": 20, "ios": 20, "pc": 20},
+    "print_step": {"default": 6, "android": 6, "ios": 6, "pc": 6},
+    "print_strategy": "fast",
+}
+
+
 @dataclass
 class _ActiveFeishuStream:
     """In-flight streaming interactive card state for one conversation."""
 
     message_id: str | None = None
+    card_id: str | None = None
     body_text: str = ""
     pending_parts: list[str] | None = None
     active_status: str = ""
+    sequence: int = 0
+    pushed_answer: str = ""
+    pushed_status: str = ""
+    desired_answer: str = ""
+    desired_status: str = ""
+    dirty: bool = False
+    patch_mode: bool = False
+    shutdown: bool = False
+    pump: asyncio.Task[None] | None = None
 
 
 def _extract_feishu_message_id(data: dict[str, Any]) -> str | None:
@@ -220,6 +240,46 @@ def _build_stream_card(body_text: str, *, status_text: str = "") -> dict[str, An
         "schema": "2.0",
         "config": {"update_multi": True},
         "body": {"elements": elements},
+    }
+
+
+def _cardkit_text(text: str, *, limit: int = 100000) -> str:
+    """CardKit element content must be 1..100000 characters."""
+    cleaned = text.strip()
+    if not cleaned:
+        return _CARDKIT_PLACEHOLDER
+    return cleaned[:limit]
+
+
+def _build_cardkit_stream_card(body_text: str, *, status_text: str = "") -> dict[str, Any]:
+    """JSON 2.0 card entity opened in Feishu's streaming mode.
+
+    The client typewrites element updates locally. Pushing the whole message
+    with PATCH re-renders the card and stalls the model stream.
+    """
+    return {
+        "schema": "2.0",
+        "config": {
+            "update_multi": True,
+            "streaming_mode": True,
+            "summary": {"content": "生成中"},
+            "streaming_config": _CARDKIT_STREAM_CONFIG,
+        },
+        "body": {
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "element_id": _CARDKIT_ANSWER_ID,
+                    "content": _cardkit_text(_normalize_feishu_markdown(body_text) if body_text else ""),
+                },
+                {
+                    "tag": "markdown",
+                    "element_id": _CARDKIT_STATUS_ID,
+                    "content": _cardkit_text(status_text, limit=200),
+                    "text_size": "notation",
+                },
+            ]
+        },
     }
 
 
@@ -1031,6 +1091,9 @@ class FeishuChannel(BaseChannel):
         if state.pending_parts is not None:
             state.pending_parts.clear()
         state.active_status = ""
+        if state.card_id and not state.shutdown:
+            await self._shutdown_cardkit_stream(state, final_body)
+            return
         if state.message_id:
             msg_id = state.message_id
             state.message_id = None
@@ -1189,6 +1252,144 @@ class FeishuChannel(BaseChannel):
             return True, _extract_feishu_message_id(data)
         return False, None
 
+    async def _cardkit_request(self, method: str, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Call one CardKit endpoint and return the JSON body."""
+        http = await self._ensure_http()
+        headers = await self._get_auth_headers()
+        url = f"{self._api_base}{path}"
+        request = getattr(http, method)
+        try:
+            async with request(url, headers=headers, json=payload) as resp:
+                data = await resp.json()
+                return data if isinstance(data, dict) else {"code": -1, "msg": "invalid_json"}
+        except (
+            aiohttp.ClientError,
+            TimeoutError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            RuntimeError,
+            AttributeError,
+        ):
+            logger.warning("Feishu CardKit %s %s failed", method, path, exc_info=True)
+            return {"code": -1, "msg": "http_error"}
+
+    async def _create_cardkit_entity(self, card: dict[str, Any]) -> str | None:
+        data = await self._cardkit_request(
+            "post",
+            "/cardkit/v1/cards",
+            {"type": "card_json", "data": json.dumps(card, ensure_ascii=False)},
+        )
+        if data.get("code") != 0:
+            logger.info(
+                "Feishu CardKit create unavailable: code=%s msg=%s",
+                data.get("code"),
+                data.get("msg", "unknown"),
+            )
+            return None
+        payload = data.get("data")
+        card_id = str(payload.get("card_id") or "").strip() if isinstance(payload, dict) else ""
+        return card_id or None
+
+    async def _open_cardkit_stream(
+        self,
+        subject: ChannelSubject,
+        state: _ActiveFeishuStream,
+        *,
+        answer: str,
+        status: str,
+    ) -> bool:
+        """Create a streaming card entity and send it once."""
+        card = _build_cardkit_stream_card(answer, status_text=status)
+        card_id = await self._create_cardkit_entity(card)
+        if not card_id:
+            return False
+        content = json.dumps({"type": "card", "data": {"card_id": card_id}}, ensure_ascii=False)
+        try:
+            await self._acquire_rate_slot()
+            self._mark_receipt_attempted()
+            delivered, msg_id = await self._deliver_with_id(subject, msg_type="interactive", content=content)
+        except Exception:  # pylint: disable=broad-except
+            logger.warning("Feishu streaming card send failed", exc_info=True)
+            return False
+        if not delivered:
+            return False
+        self._mark_receipt_delivered()
+        state.card_id = card_id
+        state.message_id = msg_id
+        state.pushed_answer = _cardkit_text(_normalize_feishu_markdown(answer) if answer else "")
+        state.pushed_status = _cardkit_text(status, limit=200)
+        state.desired_answer = state.pushed_answer
+        state.desired_status = state.pushed_status
+        return True
+
+    def _kick_cardkit_pump(self, state: _ActiveFeishuStream) -> None:
+        """Push the latest element text without blocking the model stream."""
+        if state.shutdown or not state.card_id:
+            return
+        state.dirty = True
+        pump = state.pump
+        if pump is None or pump.done():
+            state.pump = asyncio.create_task(self._run_cardkit_pump(state))
+
+    async def _put_cardkit_element(self, state: _ActiveFeishuStream, element_id: str, content: str) -> bool:
+        if not state.card_id:
+            return False
+        state.sequence += 1
+        data = await self._cardkit_request(
+            "put",
+            f"/cardkit/v1/cards/{quote(state.card_id, safe='')}/elements/{quote(element_id, safe='')}/content",
+            {"content": content, "sequence": state.sequence},
+        )
+        if data.get("code") == 0:
+            return True
+        logger.warning(
+            "Feishu CardKit content update failed: element=%s code=%s msg=%s",
+            element_id,
+            data.get("code"),
+            data.get("msg", "unknown"),
+        )
+        return False
+
+    async def _run_cardkit_pump(self, state: _ActiveFeishuStream) -> None:
+        while state.dirty and state.card_id and not state.shutdown:
+            state.dirty = False
+            answer = state.desired_answer
+            status = state.desired_status
+            if answer and answer != state.pushed_answer:
+                if not await self._put_cardkit_element(state, _CARDKIT_ANSWER_ID, answer):
+                    return
+                state.pushed_answer = answer
+            if status and status != state.pushed_status:
+                if not await self._put_cardkit_element(state, _CARDKIT_STATUS_ID, status):
+                    return
+                state.pushed_status = status
+
+    async def _shutdown_cardkit_stream(self, state: _ActiveFeishuStream, final_text: str) -> None:
+        """Flush the latest Markdown and turn streaming mode off."""
+        if state.shutdown or not state.card_id:
+            return
+        normalized = _normalize_feishu_markdown(final_text) if final_text else ""
+        if normalized:
+            state.desired_answer = _cardkit_text(normalized)
+        state.desired_status = _CARDKIT_PLACEHOLDER
+        state.dirty = True
+        pump = state.pump
+        if pump is not None and not pump.done():
+            await pump
+        if state.dirty:
+            await self._run_cardkit_pump(state)
+        state.sequence += 1
+        await self._cardkit_request(
+            "patch",
+            f"/cardkit/v1/cards/{quote(state.card_id, safe='')}/settings",
+            {
+                "settings": json.dumps({"config": {"streaming_mode": False}}, ensure_ascii=False),
+                "sequence": state.sequence,
+            },
+        )
+        state.shutdown = True
+        state.body_text = normalized or state.body_text
+
     async def _patch_card_message(self, message_id: str, card: dict[str, Any]) -> bool:
         """Update an interactive card in place via ``PATCH /im/v1/messages/{message_id}``."""
         http = await self._ensure_http()
@@ -1281,8 +1482,25 @@ class FeishuChannel(BaseChannel):
 
         async def _push_card_snapshot(body_text: str, *, status_text: str = "") -> bool:
             nonlocal card_supported
-            if not card_supported:
+            if not card_supported or state.shutdown:
                 return False
+            if state.card_id:
+                state.desired_answer = _cardkit_text(_normalize_feishu_markdown(body_text) if body_text else "")
+                state.desired_status = _cardkit_text(status_text, limit=200)
+                state.body_text = body_text
+                self._kick_cardkit_pump(state)
+                return True
+            if not state.patch_mode:
+                opened = await self._open_cardkit_stream(
+                    subject,
+                    state,
+                    answer=body_text,
+                    status=status_text,
+                )
+                if opened:
+                    state.body_text = body_text
+                    return True
+                state.patch_mode = True
             card = _build_stream_card(body_text, status_text=status_text)
             if state.message_id:
                 ok = await self._patch_card_message(state.message_id, card)
@@ -1334,6 +1552,18 @@ class FeishuChannel(BaseChannel):
             filtered_delta_parts.clear()
             final_text = self._clean_output(raw_joined)
             state.active_status = ""
+            if state.card_id and not state.shutdown:
+                await self._shutdown_cardkit_stream(state, final_text or state.body_text)
+                if reset_stream:
+                    state.card_id = None
+                    state.message_id = None
+                    state.body_text = ""
+                    state.shutdown = False
+                    state.sequence = 0
+                    state.pushed_answer = ""
+                    state.pushed_status = ""
+                    state.pump = None
+                return
             if final_text:
                 chunks = split_markdown_chunks(final_text, self._config.max_card_length) or [final_text]
                 if state.message_id:
@@ -1477,6 +1707,9 @@ class FeishuChannel(BaseChannel):
                 self._suppress_outbound_text_filter_finish()
             return False
         finally:
+            if state.card_id and not state.shutdown:
+                with contextlib.suppress(Exception):
+                    await self._shutdown_cardkit_stream(state, state.body_text)
             self._active_stream_cards.pop(subject.subject_id, None)
             if timeout_guard:
                 timeout_guard.cancel()

@@ -1133,6 +1133,7 @@ async def test_feishu_streaming_card_updates_in_place_and_clears_typing_reaction
     channel._token_expires_at = time.time() + 3600
 
     posts: list[tuple[str, dict[str, object]]] = []
+    puts: list[tuple[str, dict[str, object]]] = []
     patches: list[tuple[str, dict[str, object]]] = []
     deletes: list[str] = []
 
@@ -1161,7 +1162,14 @@ async def test_feishu_streaming_card_updates_in_place_and_clears_typing_reaction
             posts.append((url, json))
             if "/reactions" in url:
                 return _Resp(200, {"code": 0, "data": {"reaction_id": "react_typing_1"}})
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp(200, {"code": 0, "data": {"card_id": "card_stream_1"}})
             return _Resp(200, {"code": 0, "data": {"message_id": "om_stream_card_1"}})
+
+        def put(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            puts.append((url, json))
+            return _Resp(200, {"code": 0})
 
         def patch(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
             del headers
@@ -1188,24 +1196,29 @@ async def test_feishu_streaming_card_updates_in_place_and_clears_typing_reaction
         }
     )
 
+    created = [p for p in posts if p[0].rstrip("/").endswith("/cardkit/v1/cards")]
+    assert len(created) == 1
+    created_card = json.loads(str(created[0][1]["data"]))
+    assert created_card["schema"] == "2.0"
+    assert created_card["config"]["streaming_mode"] is True
+    assert "🔧 正在执行命令" in json.dumps(created_card, ensure_ascii=False)
+
     msg_posts = [p for p in posts if "/im/v1/messages?" in p[0]]
     assert len(msg_posts) == 1
     assert msg_posts[0][1]["msg_type"] == "interactive"
-    first_card = json.loads(str(msg_posts[0][1]["content"]))
-    assert first_card["schema"] == "2.0"
-    assert first_card["config"]["update_multi"] is True
-    assert "elements" not in first_card
-    assert all(el["tag"] == "markdown" for el in first_card["body"]["elements"])
-    assert "🔧 正在执行命令" in json.dumps(first_card, ensure_ascii=False)
+    sent_card = json.loads(str(msg_posts[0][1]["content"]))
+    assert sent_card == {"type": "card", "data": {"card_id": "card_stream_1"}}
 
-    assert len(patches) >= 2
-    assert all("/im/v1/messages/om_stream_card_1" in url for url, _ in patches)
-    final_card = json.loads(str(patches[-1][1]["content"]))
-    final_answer = next(el for el in final_card["body"]["elements"] if el.get("element_id") == "answer")
-    assert final_answer["tag"] == "markdown"
-    assert "第一段内容" in final_answer["content"]
-    assert "第二段内容" in final_answer["content"]
-    assert "🔧 正在执行命令" not in json.dumps(final_card, ensure_ascii=False)
+    answer_puts = [payload for url, payload in puts if url.endswith("/elements/answer/content")]
+    assert answer_puts
+    assert "第一段内容" in str(answer_puts[-1]["content"])
+    assert "第二段内容" in str(answer_puts[-1]["content"])
+    settings = [payload for url, payload in patches if url.endswith("/settings")]
+    assert len(settings) == 1
+    assert json.loads(str(settings[0]["settings"]))["config"]["streaming_mode"] is False
+    sequences = [int(payload["sequence"]) for _url, payload in puts]
+    sequences.append(int(settings[0]["sequence"]))
+    assert sequences == list(range(1, len(sequences) + 1))
     assert any(url.endswith("/im/v1/messages/om_inbound_1/reactions/react_typing_1") for url in deletes)
 
 
@@ -1218,7 +1231,36 @@ async def test_feishu_streaming_card_falls_back_to_post_when_card_create_fails()
         yield MessageEvent.completed()
 
     channel = FeishuChannel(processor=_processor, config=_make_config())
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
     sent_types: list[str] = []
+
+    class _Resp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self.status = 200
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(
+            self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object] | None = None
+        ) -> _Resp:
+            del headers, json
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp({"code": 99991672, "msg": "cardkit disabled"})
+            return _Resp({"code": 0, "data": {"message_id": "om_fallback"}})
+
+    channel._http = _Http()  # type: ignore[assignment]
 
     async def _fake_send(
         *,
