@@ -273,6 +273,7 @@ def _require_qq_image_url(url: str) -> None:
 # QQ API requires incrementing msg_seq to avoid deduplication (error 40054005).
 # ---------------------------------------------------------------------------
 
+_QQ_MAX_TEXT_LEN = 4000  # conservative; QQ rejects >~5000 UTF-8 bytes with 40054007
 _msg_seq: dict[str, int] = {}
 _msg_seq_lock = threading.Lock()
 
@@ -393,6 +394,42 @@ QQConfig.required_credentials = ("app_id", "secret")  # type: ignore[attr-define
 # ---------------------------------------------------------------------------
 # Channel Implementation
 # ---------------------------------------------------------------------------
+
+
+def _is_length_rejection(exc: Exception) -> bool:
+    """Whether *exc* is QQ's 40054007 "message too long" send rejection."""
+    match = re.search(r"\"code\":(\d+)", str(exc))
+    return bool(match and match.group(1) == "40054007")
+
+
+def split_qq_text(text: str, limit: int = _QQ_MAX_TEXT_LEN) -> list[str]:
+    """Split *text* into parts of at most *limit* chars, preferring line boundaries.
+
+    Mirrors split_whatsapp_text (whatsapp.py) so both channels behave the same
+    when a platform rejects oversized messages. The 40054007 limit is not
+    published by QQ; the default keeps UTF-8 byte length (the metric QQ caps)
+    safely under the last observed rejection threshold.
+    """
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+        window = remaining[:limit]
+        cut = window.rfind("\n")
+        if cut < limit // 3:
+            cut = window.rfind(" ")
+        if cut <= 0:
+            cut = limit
+        chunks.append(remaining[:cut])
+        remaining = remaining[cut:].lstrip("\n")
+    return chunks
 
 
 class QQChannel(BaseChannel):
@@ -811,10 +848,7 @@ class QQChannel(BaseChannel):
 
         if target_key in self._markdown_unsupported:
             # Known: markdown not supported, send plain text directly
-            plain_payload: dict[str, Any] = {"content": text, "msg_type": 0}
-            if msg_id:
-                plain_payload["msg_id"] = msg_id
-            await self._send_message(subject.subject_id, plain_payload, msg_type, meta)
+            await self._send_plain_text_split(subject, text, msg_type, meta)
             return
 
         # Try markdown (msg_type=2)
@@ -841,10 +875,39 @@ class QQChannel(BaseChannel):
 
         logger.info("QQChannel markdown not supported for %s, falling back to plain text", target_key)
         self._markdown_unsupported.add(target_key)
-        payload = {"content": text, "msg_type": 0}
-        if msg_id:
-            payload["msg_id"] = msg_id
-        await self._send_message(subject.subject_id, payload, msg_type, meta)
+        await self._send_plain_text_split(subject, text, msg_type, meta)
+
+    async def _send_plain_text_split(
+        self,
+        subject: ChannelSubject,
+        text: str,
+        msg_type: str,
+        meta: dict[str, Any],
+    ) -> None:
+        """Send plain text, splitting into follow-up parts when QQ rejects it as too long (40054007).
+
+        QQ returns 40054007 ("长度超长") for oversized group/C2C messages; before the
+        split the whole reply was lost (TencentCloud/Octop#3249). The rejection is
+        handled reactively because QQ does not publish the exact threshold and the
+        reporter saw longer replies succeed. Parts re-use the passive msg_id so every
+        chunk stays a passive reply; _get_next_msg_seq keeps msg_seq unique. Content
+        is preserved verbatim across parts; markdown conversion already happened in
+        _send_text.
+        """
+        try:
+            await self._send_message(subject.subject_id, {"content": text, "msg_type": 0}, msg_type, meta)
+            return
+        except RuntimeError as exc:
+            if not _is_length_rejection(exc):
+                raise
+
+        logger.warning("QQChannel message rejected as too long (40054007); splitting into parts")
+        msg_id = meta.get("msg_id")
+        for part in split_qq_text(text):
+            payload: dict[str, Any] = {"content": part, "msg_type": 0}
+            if msg_id:
+                payload["msg_id"] = msg_id
+            await self._send_message(subject.subject_id, payload, msg_type, meta)
 
     async def _send_content(self, subject: ChannelSubject, parts: list[ContentPart]) -> None:
         """Send rich content (text + media) to the destination."""
