@@ -944,6 +944,16 @@ class TestFeishuChannelExtendedUnit:
         assert start_calls == []
         assert ch._ws_reconnecting_since is not None
 
+    def test_run_ws_thread_swallows_cancelled_error(self) -> None:
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        client = MagicMock()
+        client.start.side_effect = asyncio.CancelledError()
+        ch._ws_client = client
+
+        ch._run_ws_thread()
+
+        assert ch._ws_loop is None
+
     def test_init_preserves_custom_constraints(self) -> None:
         """Timeout/rate-limit constraints stay intact (display flags follow config)."""
         constraints = ChannelConstraints(
@@ -1003,3 +1013,371 @@ class TestFeishuChannelExtendedUnit:
 
         # Bot messages should be skipped
         assert len(enqueued) == 0
+
+
+def test_feishu_card_click_keeps_private_chat() -> None:
+    """A private chat id starts with oc_. The click must stay on that user."""
+    from octop_gateway.approval import ApprovalChoice, ApprovalPrompt, feishu_interactive_card
+    from octop_gateway.channels.feishu import _stamp_feishu_route
+
+    channel = FeishuChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    prompt = ApprovalPrompt(
+        "pend1",
+        "approval",
+        "需要确认这次操作",
+        "执行指令",
+        (ApprovalChoice("approve", "批准", "primary"),),
+        ack="已批准，继续执行…",
+    )
+    card = feishu_interactive_card(prompt)
+    subject = ChannelSubject(
+        subject_id="ou_user",
+        chat_type="p2p",
+        metadata={"chat_type": "p2p", "chat_id": "oc_private", "sender_id": "ou_user"},
+    )
+    _stamp_feishu_route(card, subject)
+    value = card["elements"][1]["actions"][0]["value"]
+    event = SimpleNamespace(
+        action=SimpleNamespace(value=value),
+        operator=SimpleNamespace(open_id="ou_user"),
+        context=SimpleNamespace(open_chat_id="oc_private"),
+    )
+    response = channel._on_card_action(SimpleNamespace(event=event))
+    assert queued[0]["chat_type"] == "p2p"
+    assert "thread_id" not in queued[0]
+    inbound = channel.parse_inbound(queued[0])
+    assert inbound.channel_subject is not None
+    assert inbound.channel_subject.subject_id == "ou_user"
+    assert "/approve pend1" in str(queued[0]["content"])
+    assert response is not None
+    assert response.toast.content == "已批准，继续执行…"
+    assert response.card.type == "raw"
+    assert all(element.get("tag") != "action" for element in response.card.data["elements"])
+    again = channel._on_card_action(SimpleNamespace(event=event))
+    assert len(queued) == 1
+    assert again.card.type == "raw"
+
+
+@pytest.mark.asyncio
+async def test_feishu_card_click_in_topic_replies_to_card_message_not_synthetic_id() -> None:
+    """Topic card clicks must reply to open_message_id, never to card:<req>:<choice>."""
+    from octop_gateway.approval import ApprovalChoice, ApprovalPrompt, feishu_interactive_card
+    from octop_gateway.channels.feishu import _stamp_feishu_route
+
+    channel = FeishuChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    prompt = ApprovalPrompt(
+        "pend-topic",
+        "approval",
+        "需要确认这次操作",
+        "执行指令",
+        (ApprovalChoice("approve", "批准", "primary"),),
+    )
+    card = feishu_interactive_card(prompt)
+    subject = ChannelSubject(
+        subject_id="omt_topic_1",
+        chat_type="group",
+        metadata={
+            "chat_type": "group",
+            "chat_id": "oc_group_1",
+            "sender_id": "ou_user",
+            "thread_id": "omt_topic_1",
+        },
+    )
+    _stamp_feishu_route(card, subject)
+    value = card["elements"][1]["actions"][0]["value"]
+    event = SimpleNamespace(
+        action=SimpleNamespace(value=value),
+        operator=SimpleNamespace(open_id="ou_user"),
+        context=SimpleNamespace(open_chat_id="oc_group_1", open_message_id="om_card_real"),
+    )
+    channel._on_card_action(SimpleNamespace(event=event))
+    inbound = channel.parse_inbound(queued[0])
+    assert inbound.channel_subject is not None
+    assert inbound.channel_subject.subject_id == "omt_topic_1"
+
+    reply_calls: list[str] = []
+
+    async def _fake_reply(message_id: str, *, msg_type: str, content: str) -> dict[str, int]:
+        del msg_type, content
+        reply_calls.append(message_id)
+        return {"code": 0}
+
+    channel._reply_message = _fake_reply  # type: ignore[method-assign]
+    await channel._send_text(inbound.channel_subject, "resumed answer")
+    assert reply_calls == ["om_card_real"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_streaming_card_updates_in_place_and_clears_typing_reaction() -> None:
+    """Feishu streams tool progress + deltas via one interactive card and removes Typing on exit."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.tool_start("bash", tool_hint_text="🔧 正在执行命令")
+        yield MessageEvent.delta("第一段内容\n\n")
+        await asyncio.sleep(0.12)
+        yield MessageEvent.delta("第二段内容")
+        yield MessageEvent.completed()
+
+    cfg = FeishuConfig(
+        app_id=_FEISHU_APP_ID,
+        app_secret=_FEISHU_APP_SECRET,
+        streaming_mode="card",
+        stream_update_interval=0.1,
+    )
+    channel = FeishuChannel(processor=_processor, config=cfg)
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
+
+    posts: list[tuple[str, dict[str, object]]] = []
+    puts: list[tuple[str, dict[str, object]]] = []
+    patches: list[tuple[str, dict[str, object]]] = []
+    deletes: list[str] = []
+
+    class _Resp:
+        def __init__(self, status: int, body: dict[str, object]) -> None:
+            self.status = status
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def text(self) -> str:
+            return json.dumps(self._body)
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            posts.append((url, json))
+            if "/reactions" in url:
+                return _Resp(200, {"code": 0, "data": {"reaction_id": "react_typing_1"}})
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp(200, {"code": 0, "data": {"card_id": "card_stream_1"}})
+            return _Resp(200, {"code": 0, "data": {"message_id": "om_stream_card_1"}})
+
+        def put(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            puts.append((url, json))
+            return _Resp(200, {"code": 0})
+
+        def patch(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            patches.append((url, json))
+            return _Resp(200, {"code": 0})
+
+        def delete(self, url: str, *, headers: dict[str, str] | None = None) -> _Resp:
+            del headers
+            deletes.append(url)
+            return _Resp(200, {"code": 0})
+
+    channel._http = _Http()  # type: ignore[assignment]
+    channel._typing_reactions["om_inbound_1"] = None
+    await channel._add_reaction("om_inbound_1", "Typing")
+
+    await channel.handle_inbound(
+        {
+            "message_id": "om_inbound_1",
+            "message_type": "text",
+            "content": '{"text":"检查状态"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_1", "sender_type": "user"},
+        }
+    )
+
+    created = [p for p in posts if p[0].rstrip("/").endswith("/cardkit/v1/cards")]
+    assert len(created) == 1
+    created_card = json.loads(str(created[0][1]["data"]))
+    assert created_card["schema"] == "2.0"
+    assert created_card["config"]["streaming_mode"] is True
+    answer_puts = [payload for url, payload in puts if url.endswith("/elements/answer/content")]
+    visible = json.dumps({"card": created_card, "puts": answer_puts}, ensure_ascii=False)
+    assert "🔧 正在执行命令" in visible
+
+    msg_posts = [p for p in posts if "/im/v1/messages?" in p[0]]
+    assert len(msg_posts) == 1
+    assert msg_posts[0][1]["msg_type"] == "interactive"
+    sent_card = json.loads(str(msg_posts[0][1]["content"]))
+    assert sent_card == {"type": "card", "data": {"card_id": "card_stream_1"}}
+
+    assert answer_puts
+    assert "第一段内容" in str(answer_puts[-1]["content"])
+    assert "第二段内容" in str(answer_puts[-1]["content"])
+    settings = [payload for url, payload in patches if url.endswith("/settings")]
+    assert len(settings) == 1
+    settings_config = json.loads(str(settings[0]["settings"]))["config"]
+    assert settings_config["streaming_mode"] is False
+    assert "第二段内容" in settings_config["summary"]["content"]
+    sequences = [int(payload["sequence"]) for _url, payload in puts]
+    sequences.append(int(settings[0]["sequence"]))
+    assert sequences == list(range(1, len(sequences) + 1))
+    assert any(url.endswith("/im/v1/messages/om_inbound_1/reactions/react_typing_1") for url in deletes)
+
+
+@pytest.mark.asyncio
+async def test_feishu_streaming_card_falls_back_to_post_when_card_create_fails() -> None:
+    """When interactive card creation is rejected, Feishu falls back to msg_type=post."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.delta("兜底正文内容")
+        yield MessageEvent.completed()
+
+    channel = FeishuChannel(processor=_processor, config=_make_config())
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
+    sent_types: list[str] = []
+
+    class _Resp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self.status = 200
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(
+            self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object] | None = None
+        ) -> _Resp:
+            del headers, json
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp({"code": 99991672, "msg": "cardkit disabled"})
+            return _Resp({"code": 0, "data": {"message_id": "om_fallback"}})
+
+    channel._http = _Http()  # type: ignore[assignment]
+
+    async def _fake_send(
+        *,
+        receive_id: str,
+        receive_id_type: str,
+        msg_type: str,
+        content: str,
+    ) -> dict[str, object]:
+        del receive_id, receive_id_type, content
+        sent_types.append(msg_type)
+        if msg_type == "interactive":
+            return {"code": 230099, "msg": "card disabled"}
+        return {"code": 0}
+
+    channel._send_message = _fake_send  # type: ignore[method-assign]
+    await channel.handle_inbound(
+        {
+            "message_id": "om_in_fallback",
+            "message_type": "text",
+            "content": '{"text":"hi"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_2", "sender_type": "user"},
+        }
+    )
+
+    assert sent_types == ["interactive", "post"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_first_card_is_the_answer_not_a_status_line() -> None:
+    """The first card carries the reply. A status sentence is not the message."""
+
+    async def _processor(_msg: InboundMessage):
+        await asyncio.sleep(0.05)
+        yield MessageEvent.delta("你好")
+        yield MessageEvent.completed()
+
+    cfg = FeishuConfig(
+        app_id=_FEISHU_APP_ID,
+        app_secret=_FEISHU_APP_SECRET,
+        streaming_mode="card",
+        stream_update_interval=0.1,
+    )
+    channel = FeishuChannel(processor=_processor, config=cfg)
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
+
+    posts: list[tuple[str, dict[str, object]]] = []
+    patches: list[tuple[str, dict[str, object]]] = []
+
+    class _Resp:
+        def __init__(self, status: int, body: dict[str, object]) -> None:
+            self.status = status
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def text(self) -> str:
+            return json.dumps(self._body)
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            posts.append((url, json))
+            if "/reactions" in url:
+                return _Resp(200, {"code": 0, "data": {"reaction_id": "react_typing_1"}})
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp(200, {"code": 0, "data": {"card_id": "card_stream_1"}})
+            return _Resp(200, {"code": 0, "data": {"message_id": "om_stream_card_1"}})
+
+        def put(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del url, headers, json
+            return _Resp(200, {"code": 0})
+
+        def patch(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            patches.append((url, json))
+            return _Resp(200, {"code": 0})
+
+        def delete(self, url: str, *, headers: dict[str, str] | None = None) -> _Resp:
+            del url, headers
+            return _Resp(200, {"code": 0})
+
+    channel._http = _Http()  # type: ignore[assignment]
+    await channel.handle_inbound(
+        {
+            "message_id": "om_inbound_wait",
+            "message_type": "text",
+            "content": '{"text":"在吗"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_1", "sender_type": "user"},
+        }
+    )
+
+    created = [payload for url, payload in posts if url.rstrip("/").endswith("/cardkit/v1/cards")]
+    assert len(created) == 1
+    created_card = json.loads(str(created[0]["data"]))
+    created_blob = json.dumps(created_card, ensure_ascii=False)
+    assert "你好" in created_blob
+    assert "已完成" not in created_blob
+    assert "生成中" not in created_blob
+    settings = [payload for url, payload in patches if url.endswith("/settings")]
+    assert settings
+    summary = json.loads(str(settings[-1]["settings"]))["config"]["summary"]["content"]
+    assert summary == "你好"
+    assert any("/messages/om_inbound_wait/reactions" in url for url, _payload in posts)

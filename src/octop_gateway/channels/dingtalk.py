@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
 import uuid
 from collections import OrderedDict
@@ -19,6 +20,7 @@ from typing import Any, Literal
 import aiohttp
 
 from octop_gateway.channel import BaseChannel, ChannelConfig, MessageProcessor
+from octop_gateway.constraints import ChannelConstraints, ReplyTimeoutGuard, tool_hint_message
 from octop_gateway.models import (
     AudioContent,
     ChannelSubject,
@@ -26,9 +28,12 @@ from octop_gateway.models import (
     FileContent,
     ImageContent,
     InboundMessage,
+    MessageEvent,
+    MessageEventType,
     TextContent,
 )
 from octop_gateway.push_routing import alias_subject_fields
+from octop_gateway.utils import close_event_stream, extract_media, extract_text, split_markdown_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +41,26 @@ logger = logging.getLogger(__name__)
 _API_BASE = "https://api.dingtalk.com"
 _OAPI_BASE = "https://oapi.dingtalk.com"
 _DEDUP_MAX_SIZE = 1000
+_DEFAULT_AI_CARD_TEMPLATE_ID = "382e4302-551d-4880-bf29-a30acfab2e71.schema"
+_AI_CARD_STATUS_PROCESSING = "1"
+_AI_CARD_STATUS_INPUTTING = "2"
+_AI_CARD_STATUS_FINISHED = "3"
+_AI_CARD_STATUS_FAILED = "5"
+_DINGTALK_MAX_TEXT_LEN = 3800
+_WEBHOOK_EXPIRY_MARGIN_S = 5.0
 
 # Token refresh interval (1.5 hours, token valid for 2 hours)
 _TOKEN_REFRESH_INTERVAL = 5400
+
+
+@dataclass
+class _ActiveDingTalkStream:
+    """In-flight DingTalk AI streaming card state for one conversation."""
+
+    track_id: str | None = None
+    body_text: str = ""
+    pending_parts: list[str] | None = None
+    inputting_marked: bool = False
 
 
 @dataclass
@@ -51,11 +73,21 @@ class DingTalkConfig(ChannelConfig):
         robot_code: Robot code for proactive messaging. If empty, uses app_key.
         channel_id: Optional explicit channel ID; auto-generated UUID if omitted.
         tenant_id: Optional tenant identifier for multi-tenant deployments.
+        streaming_mode: 'card' to stream via DingTalk AI Markdown card (auto-falling
+            back to webhook/OpenAPI if unpermitted), or 'off' for buffered Markdown.
+        ai_card_template_id: DingTalk AI Markdown card template ID.
+        approval_card_template_id: Optional DingTalk interactive card template ID
+            for native approval button callbacks.
+        stream_update_interval: Minimum seconds between streaming updates.
     """
 
     app_key: str = ""
     app_secret: str = ""
     robot_code: str = ""
+    streaming_mode: str = "card"
+    ai_card_template_id: str = _DEFAULT_AI_CARD_TEMPLATE_ID
+    approval_card_template_id: str = ""
+    stream_update_interval: float = 0.4
 
     @property
     def effective_robot_code(self) -> str:
@@ -104,6 +136,18 @@ class DingTalkChannel(BaseChannel):
         # Stream connection session ID (generated on each connect)
         self._stream_session_id: str | None = None
         self._seen_messages: OrderedDict[str, None] = OrderedDict()
+        self._ai_card_unavailable: bool = False
+        self._active_stream_cards: dict[str, _ActiveDingTalkStream] = {}
+        self._tool_hint_at: dict[str, float] = {}
+
+    def _default_constraints(self) -> ChannelConstraints:
+        return ChannelConstraints(
+            reply_timeout=12.0,
+            timeout_strategy="placeholder",
+            send_rate_limit=(5, 5.0),
+            show_thinking=False,
+            show_tool_hints=True,
+        )
 
     def _is_duplicate(self, msg_id: str) -> bool:
         """Check and record DingTalk msg_id for deduplication."""
@@ -214,11 +258,20 @@ class DingTalkChannel(BaseChannel):
         credential = dingtalk_stream.Credential(self._config.app_key, self._config.app_secret)
         self._stream_client = dingtalk_stream.DingTalkStreamClient(credential)
 
-        # Register callback handler for robot messages
+        # Register callback handler for robot messages and interactive card clicks
         handler = _DingTalkMessageHandler(self)
         self._stream_client.register_callback_handler(
             dingtalk_stream.ChatbotMessage.TOPIC,
             handler,
+        )
+        card_topic = getattr(
+            getattr(dingtalk_stream, "CallbackHandler", None),
+            "TOPIC_CARD_CALLBACK",
+            "/v1.0/card/instances/callback",
+        )
+        self._stream_client.register_callback_handler(
+            card_topic,
+            _DingTalkCardCallbackHandler(self),
         )
 
         # The gateway already owns an asyncio event loop, so run the SDK's
@@ -296,19 +349,52 @@ class DingTalkChannel(BaseChannel):
     # Sending
     # =========================================================================
 
+    async def _on_tool_start(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Throttle tool-start hints in buffered mode to avoid chat spam."""
+        if not self._constraints.show_tool_hints:
+            return
+        throttle = max(0.0, float(self._constraints.tool_hint_throttle))
+        now = time.monotonic()
+        last = self._tool_hint_at.get(subject.subject_id)
+        if last is not None and throttle > 0 and (now - last) < throttle:
+            return
+        self._tool_hint_at[subject.subject_id] = now
+        text = tool_hint_message(event.metadata, self._constraints, phase="start")
+        await self._rate_limited_send(subject, text)
+
+    async def _on_tool_end(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Suppress separate TOOL_END completion messages on DingTalk."""
+        del subject, event
+
+    @staticmethod
+    def _is_webhook_usable(meta: dict[str, Any]) -> bool:
+        webhook_url = str(meta.get("webhook_url") or "").strip()
+        if not webhook_url:
+            return False
+        raw_exp = meta.get("webhook_expires_at")
+        if raw_exp is None:
+            return True
+        try:
+            expires_at = float(raw_exp)
+        except (TypeError, ValueError):
+            return True
+        return expires_at <= 0 or (time.time() + _WEBHOOK_EXPIRY_MARGIN_S) < expires_at
+
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send a text message to a DingTalk subject or group.
 
-        Uses the webhook URL if available in metadata, otherwise falls back to
-        the OpenAPI robot/oToMessages endpoint for DM.
+        Uses the session webhook URL when still valid; if expired or rejected,
+        automatically falls back to DingTalk OpenAPI (DM or group).
         """
-        meta = subject.metadata
-        webhook_url = meta.get("webhook_url")
-
-        if webhook_url:
-            await self._send_via_webhook(webhook_url, text)
-        else:
-            await self._send_via_openapi(subject.subject_id, text, meta)
+        meta = subject.metadata or {}
+        webhook_url = str(meta.get("webhook_url") or "").strip()
+        use_webhook = self._is_webhook_usable(meta)
+        chunks = split_markdown_chunks(text, _DINGTALK_MAX_TEXT_LEN) or [text]
+        for chunk in chunks:
+            if use_webhook and webhook_url and await self._send_via_webhook(webhook_url, chunk):
+                continue
+            use_webhook = False
+            await self._send_via_openapi(subject.subject_id, chunk, meta, chat_type=subject.chat_type)
 
     async def _send_content(self, subject: ChannelSubject, parts: list[ContentPart]) -> None:
         """Send rich content parts to DingTalk.
@@ -370,11 +456,10 @@ class DingTalkChannel(BaseChannel):
             elif getattr(media, "data", None) or getattr(media, "local_path", None):
                 await self._send_text(subject, f"[{label} (local upload failed)]")
 
-    async def _send_via_webhook(self, webhook_url: str, text: str) -> None:
+    async def _send_via_webhook(self, webhook_url: str, text: str) -> bool:
         """Send a Markdown message via DingTalk robot webhook (reply mode).
 
-        This is the simplest sending method: POST to the session webhook URL
-        provided in the incoming message.
+        Returns True when DingTalk accepts the webhook message.
         """
         http = await self._ensure_http()
         if len(text) > 3500:
@@ -396,22 +481,29 @@ class DingTalkChannel(BaseChannel):
                 data = await resp.json()
                 errcode = data.get("errcode", 0)
                 if errcode != 0:
-                    logger.error(
-                        "DingTalk webhook send failed: errcode=%s errmsg=%s",
+                    logger.warning(
+                        "DingTalk webhook send failed (falling back to OpenAPI): errcode=%s errmsg=%s",
                         errcode,
                         data.get("errmsg", "unknown"),
                     )
+                    return False
+                self.note_outbound()
+                return True
         except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
-            logger.exception("HTTP error sending DingTalk webhook message")
+            logger.warning("HTTP error sending DingTalk webhook message; falling back to OpenAPI", exc_info=True)
+            return False
 
-    async def _send_via_openapi(self, subject_id: str, text: str, meta: dict[str, Any]) -> None:
-        """Send a single-chat (DM) message via DingTalk OpenAPI.
-
-        Uses the robot/oToMessages/batchSend endpoint for proactive DM.
-        """
+    async def _send_via_openapi(
+        self,
+        subject_id: str,
+        text: str,
+        meta: dict[str, Any],
+        *,
+        chat_type: str | None = None,
+    ) -> None:
+        """Send a DM or group message via DingTalk OpenAPI."""
         http = await self._ensure_http()
         headers = await self._get_auth_headers()
-        url = f"{_API_BASE}/v1.0/robot/oToMessages/batchSend"
 
         if len(text) > 3500:
             msg_key = "sampleText"
@@ -420,20 +512,575 @@ class DingTalkChannel(BaseChannel):
             msg_key = "sampleMarkdown"
             msg_param = {"title": "Octop", "text": text}
 
-        payload = {
-            "robotCode": self._config.effective_robot_code,
-            "userIds": [subject_id],
-            "msgKey": msg_key,
-            "msgParam": json.dumps(msg_param),
-        }
+        is_group = chat_type == "group" or str(meta.get("conversation_type", "1")) != "1"
+        if is_group:
+            open_conv_id = str(meta.get("conversation_id") or subject_id or "").strip()
+            if not open_conv_id:
+                logger.error("DingTalk OpenAPI group send requires conversation_id")
+                return
+            url = f"{_API_BASE}/v1.0/robot/groupMessages/send"
+            payload: dict[str, Any] = {
+                "robotCode": self._config.effective_robot_code,
+                "openConversationId": open_conv_id,
+                "msgKey": msg_key,
+                "msgParam": json.dumps(msg_param, ensure_ascii=False),
+            }
+        else:
+            target_user_id = str(meta.get("sender_id") or meta.get("to_handle") or subject_id)
+            url = f"{_API_BASE}/v1.0/robot/oToMessages/batchSend"
+            payload = {
+                "robotCode": self._config.effective_robot_code,
+                "userIds": [target_user_id],
+                "msgKey": msg_key,
+                "msgParam": json.dumps(msg_param, ensure_ascii=False),
+            }
 
         try:
             async with http.post(url, headers=headers, json=payload) as resp:
                 data = await resp.json()
                 if "processQueryKey" not in data and "requestId" not in data:
                     logger.error("DingTalk OpenAPI send failed: %s", data)
+                else:
+                    self.note_outbound()
         except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError):
             logger.exception("HTTP error sending DingTalk OpenAPI message")
+
+    def _build_open_space_delivery(self, subject: ChannelSubject) -> dict[str, Any] | None:
+        """Build DingTalk card ``openSpaceId`` and deliver model for DM or group."""
+        meta = subject.metadata or {}
+        is_group = subject.chat_type == "group" or str(meta.get("conversation_type", "1")) == "2"
+        if is_group:
+            conv_id = str(meta.get("conversation_id") or subject.subject_id or "").strip()
+            if not conv_id:
+                return None
+            return {
+                "openSpaceId": f"dtv1.card//IM_GROUP.{conv_id}",
+                "imGroupOpenSpaceModel": {"supportForward": True},
+                "imGroupOpenDeliverModel": {"robotCode": self._config.effective_robot_code},
+            }
+        user_id = str(meta.get("sender_id") or meta.get("to_handle") or subject.subject_id or "").strip()
+        if not user_id:
+            return None
+        return {
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{user_id}",
+            "imRobotOpenSpaceModel": {"supportForward": True},
+            "imRobotOpenDeliverModel": {"spaceType": "IM_ROBOT"},
+        }
+
+    def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
+        from octop_gateway.approval import ApprovalPrompt, dingtalk_card_params
+
+        template_id = (self._config.approval_card_template_id or "").strip()
+        if not template_id or not isinstance(prompt, ApprovalPrompt) or not prompt.choices:
+            return None
+        meta = subject.metadata or {}
+        is_group = subject.chat_type == "group" or str(meta.get("conversation_type", "1")) == "2"
+        params = dingtalk_card_params(prompt)
+        params["octop_conversation_type"] = "2" if is_group else "1"
+        params["octop_conversation_id"] = str(
+            meta.get("conversation_id") or (subject.subject_id if is_group else "") or ""
+        )
+        params["octop_sender_id"] = str(meta.get("sender_id") or meta.get("to_handle") or subject.subject_id or "")
+        return {
+            "cardTemplateId": template_id,
+            "cardParamMap": params,
+        }
+
+    async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
+        if not isinstance(card, dict):
+            return False
+        template_id = str(card.get("cardTemplateId") or "").strip()
+        param_map = card.get("cardParamMap")
+        if not template_id or not isinstance(param_map, dict):
+            return False
+        await self._finalize_open_stream_card(subject.subject_id, subject)
+        space = self._build_open_space_delivery(subject)
+        if space is None:
+            return False
+        track_id = f"approval-{uuid.uuid4().hex}"
+        body: dict[str, Any] = {
+            "cardTemplateId": template_id,
+            "outTrackId": track_id,
+            "callbackType": "STREAM",
+            "cardData": {"cardParamMap": param_map},
+            **space,
+        }
+        try:
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            self._mark_receipt_attempted()
+            async with http.post(f"{_API_BASE}/v1.0/card/instances/createAndDeliver", headers=headers, json=body) as r:
+                if r.status not in (200, 201):
+                    resp_text = await r.text()
+                    logger.warning("DingTalk approval card failed (%d): %s", r.status, resp_text[:200])
+                    return False
+            self.note_outbound()
+            self._mark_receipt_delivered()
+            return True
+        except (aiohttp.ClientError, TimeoutError, RuntimeError):
+            logger.warning("DingTalk send_approval_card failed; falling back to text", exc_info=True)
+            return False
+
+    def replace_approval_card(self, decision: object, source: object = None) -> object | None:
+        from octop_gateway.approval import ApprovalDecision, dingtalk_settled_card_params
+
+        if not isinstance(decision, ApprovalDecision):
+            return None
+        params = source if isinstance(source, dict) else {}
+        return dingtalk_settled_card_params(
+            str(params.get("octop_approval_title") or ""),
+            str(params.get("octop_approval_body") or ""),
+            decision.label,
+        )
+
+    def _handle_card_callback(self, callback_data: dict[str, Any]) -> dict[str, Any] | str:
+        """Process a DingTalk Stream interactive card button click."""
+        from octop_gateway.approval import ApprovalDecision, choice_reply_text
+
+        raw_content = callback_data.get("content")
+        if isinstance(raw_content, str):
+            try:
+                content = json.loads(raw_content)
+            except ValueError:
+                content = {}
+        elif isinstance(raw_content, dict):
+            content = raw_content
+        else:
+            content = {}
+
+        private_data = content.get("cardPrivateData") if isinstance(content.get("cardPrivateData"), dict) else content
+        params = private_data.get("params") if isinstance(private_data.get("params"), dict) else {}
+        request_id = str(params.get("octop_approval_request_id") or params.get("request_id") or "").strip()
+        action_ids = private_data.get("actionIds")
+        fallback_action = str(action_ids[0] or "") if isinstance(action_ids, list) and action_ids else ""
+        choice_id = str(
+            params.get("octop_approval_choice_id") or params.get("choice_id") or fallback_action or ""
+        ).strip()
+        if not request_id or not choice_id:
+            return "OK"
+
+        decision = self.accept_approval_click(
+            request_id,
+            choice_id,
+            str(params.get("octop_approval_settled") or ""),
+        )
+        if isinstance(decision, ApprovalDecision):
+            reply_text = decision.reply_text
+            first = decision.first
+            settled = self.replace_approval_card(decision, params)
+        else:
+            reply_text = choice_reply_text(request_id, choice_id)
+            first = True
+            settled = None
+
+        if first and reply_text.strip():
+            operator_id = str(callback_data.get("userId") or params.get("octop_sender_id") or "").strip()
+            space_type = str(callback_data.get("spaceType") or "").upper()
+            conv_type = str(params.get("octop_conversation_type") or ("2" if "GROUP" in space_type else "1"))
+            conv_id = str(
+                params.get("octop_conversation_id") or (callback_data.get("spaceId") if conv_type == "2" else "") or ""
+            ).strip()
+            self._handle_stream_message(
+                {
+                    "sender_id": operator_id or "unknown",
+                    "sender_nick": "",
+                    "conversation_id": conv_id,
+                    "conversation_type": conv_type,
+                    "msg_id": f"card:{request_id}:{choice_id}",
+                    "msgtype": "text",
+                    "text": {"content": reply_text},
+                }
+            )
+
+        if isinstance(settled, dict):
+            return {
+                "cardUpdateOptions": {"updateCardDataByKey": True},
+                "cardData": {"cardParamMap": settled},
+            }
+        return "OK"
+
+    @staticmethod
+    def _ai_card_param_map(markdown: str, flow_status: str) -> dict[str, str]:
+        return {
+            "flowStatus": flow_status,
+            "msgContent": markdown,
+            "staticMsgContent": "",
+            "sys_full_json_obj": json.dumps(
+                {"order": ["msgTitle", "msgContent", "staticMsgContent", "msgButtons"]},
+                ensure_ascii=False,
+            ),
+        }
+
+    async def _ai_card_start(self, subject: ChannelSubject, initial_markdown: str) -> str | None:
+        """Create and deliver a DingTalk AI streaming card, returning ``outTrackId``."""
+        space = self._build_open_space_delivery(subject)
+        if space is None:
+            return None
+        track_id = f"ai-{uuid.uuid4().hex}"
+        body: dict[str, Any] = {
+            "cardTemplateId": self._config.ai_card_template_id,
+            "outTrackId": track_id,
+            "callbackType": "STREAM",
+            "cardData": {"cardParamMap": self._ai_card_param_map(initial_markdown, _AI_CARD_STATUS_PROCESSING)},
+            **space,
+        }
+        try:
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            await self._acquire_rate_slot()
+            self._mark_receipt_attempted()
+            async with http.post(f"{_API_BASE}/v1.0/card/instances/createAndDeliver", headers=headers, json=body) as r:
+                if r.status not in (200, 201):
+                    resp_text = await r.text()
+                    logger.info(
+                        "DingTalk AI streaming card unavailable (HTTP %d), falling back to Markdown: %s",
+                        r.status,
+                        resp_text[:160],
+                    )
+                    self._ai_card_unavailable = True
+                    return None
+            self.note_outbound()
+            self._mark_receipt_delivered()
+            return track_id
+        except (aiohttp.ClientError, TimeoutError, RuntimeError):
+            logger.info("DingTalk AI streaming card start failed; falling back to Markdown", exc_info=True)
+            self._ai_card_unavailable = True
+            return None
+
+    async def _ai_card_put_status(self, track_id: str, markdown: str, flow_status: str) -> bool:
+        body = {
+            "outTrackId": track_id,
+            "cardData": {"cardParamMap": self._ai_card_param_map(markdown, flow_status)},
+        }
+        try:
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            async with http.put(f"{_API_BASE}/v1.0/card/instances", headers=headers, json=body) as resp:
+                return resp.status in (200, 201, 204)
+        except (aiohttp.ClientError, TimeoutError, RuntimeError):
+            logger.debug("DingTalk AI card status update failed: track=%s", track_id[:16], exc_info=True)
+            return False
+
+    async def _ai_card_stream_update(
+        self,
+        state: _ActiveDingTalkStream,
+        markdown: str,
+        *,
+        finished: bool = False,
+        failed: bool = False,
+    ) -> bool:
+        if not state.track_id:
+            return False
+        if (
+            not state.inputting_marked
+            and not finished
+            and not failed
+            and await self._ai_card_put_status(state.track_id, markdown, _AI_CARD_STATUS_INPUTTING)
+        ):
+            state.inputting_marked = True
+        body = {
+            "outTrackId": state.track_id,
+            "guid": uuid.uuid1().hex,
+            "key": "msgContent",
+            "content": markdown,
+            "isFull": True,
+            "isFinalize": finished,
+            "isError": failed,
+        }
+        try:
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            self._mark_receipt_attempted()
+            async with http.put(f"{_API_BASE}/v1.0/card/streaming", headers=headers, json=body) as resp:
+                if resp.status not in (200, 201, 204):
+                    return False
+            self.note_outbound()
+            self._mark_receipt_delivered()
+            state.body_text = markdown
+            if finished:
+                await self._ai_card_put_status(state.track_id, markdown, _AI_CARD_STATUS_FINISHED)
+            elif failed:
+                await self._ai_card_put_status(state.track_id, markdown, _AI_CARD_STATUS_FAILED)
+            return True
+        except (aiohttp.ClientError, TimeoutError, RuntimeError):
+            logger.debug("DingTalk AI card streaming update failed", exc_info=True)
+            return False
+
+    async def _finalize_open_stream_card(self, subject_id: str, subject: ChannelSubject) -> None:
+        state = self._active_stream_cards.get(subject_id)
+        if state is None:
+            return
+        pending = "".join(state.pending_parts).strip() if state.pending_parts else ""
+        final_body = self._clean_output(pending) if pending else state.body_text.strip()
+        if state.pending_parts is not None:
+            state.pending_parts.clear()
+        if state.track_id:
+            if final_body:
+                await self._ai_card_stream_update(state, final_body, finished=True)
+            else:
+                await self._ai_card_put_status(state.track_id, "", _AI_CARD_STATUS_FINISHED)
+            state.track_id = None
+            state.body_text = ""
+            state.inputting_marked = False
+        elif final_body:
+            state.body_text = ""
+            await self._send_text(subject, final_body)
+
+    async def _process_inbound(self, message: InboundMessage, subject: ChannelSubject) -> bool:
+        """Stream via DingTalk AI Markdown card when available, with automatic fallback."""
+        use_ai_card = (
+            (self._config.streaming_mode or "").strip().lower() == "card"
+            and not self._ai_card_unavailable
+            and bool(self._config.ai_card_template_id)
+            and bool(self._access_token or (self._config.app_key and self._config.app_secret))
+        )
+        if not use_ai_card:
+            try:
+                return await super()._process_inbound(message, subject)
+            finally:
+                self._tool_hint_at.pop(subject.subject_id, None)
+
+        filtered_delta_parts: list[str] = []
+        thinking_buffer: list[str] = []
+        state = _ActiveDingTalkStream(pending_parts=filtered_delta_parts)
+        self._active_stream_cards[subject.subject_id] = state
+        show_thinking = self.should_show_thinking()
+        filter_failed = False
+        in_think_tag = False
+        card_supported = True
+        last_edit_at = 0.0
+        succeeded = False
+        interval = max(0.1, float(self._config.stream_update_interval))
+        timeout_guard: ReplyTimeoutGuard | None = None
+
+        def _append_delta(chunk: str) -> bool:
+            nonlocal filter_failed, in_think_tag
+            if not chunk or filter_failed:
+                return False
+            visible = chunk
+            if not show_thinking:
+                if in_think_tag:
+                    end_idx = visible.find("</think>")
+                    if end_idx == -1:
+                        return False
+                    visible = visible[end_idx + len("</think>") :]
+                    in_think_tag = False
+                if "<think>" in visible:
+                    visible = re.sub(r"<think>.*?</think>", "", visible, flags=re.DOTALL)
+                    start_idx = visible.find("<think>")
+                    if start_idx != -1:
+                        visible = visible[:start_idx]
+                        in_think_tag = True
+            if not visible:
+                return False
+            filtered = self._filter_outbound_text(visible, clean=False)
+            if filtered is None:
+                filter_failed = True
+                return False
+            if filtered:
+                filtered_delta_parts.append(filtered)
+                return True
+            return False
+
+        async def _send_filtered(text: str) -> None:
+            nonlocal filter_failed
+            if filter_failed:
+                return
+            filtered = self._filter_outbound_text(text, clean=True)
+            if filtered is None:
+                filter_failed = True
+                return
+            if filtered.strip():
+                await self.reply_text(subject, filtered)
+
+        async def _push_ai_snapshot(markdown: str, *, finished: bool = False) -> bool:
+            nonlocal card_supported
+            if not card_supported:
+                return False
+            if state.track_id is None:
+                track_id = await self._ai_card_start(subject, markdown)
+                if not track_id:
+                    card_supported = False
+                    return False
+                state.track_id = track_id
+            return await self._ai_card_stream_update(state, markdown, finished=finished)
+
+        async def _flush_thinking() -> None:
+            if not thinking_buffer:
+                return
+            thinking_text = "".join(thinking_buffer).strip()
+            thinking_buffer.clear()
+            if thinking_text and not filter_failed:
+                formatted = self._constraints.thinking_template.format(content=thinking_text)
+                await _send_filtered(formatted)
+
+        async def _flush_deltas(*, reset_stream: bool = False) -> None:
+            if filter_failed:
+                filtered_delta_parts.clear()
+                if reset_stream:
+                    state.track_id = None
+                    state.body_text = ""
+                    state.inputting_marked = False
+                return
+            raw_joined = "".join(filtered_delta_parts)
+            filtered_delta_parts.clear()
+            final_text = self._clean_output(raw_joined)
+            if final_text:
+                chunks = split_markdown_chunks(final_text, _DINGTALK_MAX_TEXT_LEN) or [final_text]
+                if state.track_id or card_supported:
+                    ok = await _push_ai_snapshot(chunks[0], finished=True)
+                    if not ok:
+                        await self.reply_text(subject, chunks[0])
+                    for extra in chunks[1:]:
+                        await self.reply_text(subject, extra)
+                else:
+                    for chunk in chunks:
+                        await self.reply_text(subject, chunk)
+            elif state.track_id:
+                await self._ai_card_stream_update(state, state.body_text, finished=True)
+            if reset_stream:
+                state.track_id = None
+                state.body_text = ""
+                state.inputting_marked = False
+
+        if self._constraints.reply_timeout > 0:
+
+            async def _on_reply_timeout() -> None:
+                if self._constraints.timeout_strategy == "placeholder" and not self._has_outbound_text_filter():
+                    placeholder = self._constraints.placeholder_text
+                    if not await _push_ai_snapshot(placeholder):
+                        await self._rate_limited_send(subject, placeholder)
+
+            timeout_guard = ReplyTimeoutGuard(
+                timeout=self._constraints.reply_timeout,
+                on_timeout=_on_reply_timeout,
+            )
+            timeout_guard.start()
+
+        events: Any = None
+        try:
+            events = self._processor(message)
+            async for event in events:
+                ev_text = extract_text(event.content)
+                ev_media = extract_media(event.content)
+                if event.type == MessageEventType.DELTA and ev_text:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    if _append_delta(ev_text) and not filter_failed and card_supported:
+                        now = time.monotonic()
+                        if now - last_edit_at >= interval:
+                            current_text = self._clean_output("".join(filtered_delta_parts))
+                            if current_text:
+                                chunks = split_markdown_chunks(current_text, _DINGTALK_MAX_TEXT_LEN)
+                                if chunks and await _push_ai_snapshot(chunks[0]):
+                                    last_edit_at = now
+                elif event.type == MessageEventType.THINKING and show_thinking:
+                    if not filter_failed:
+                        for part in event.content:
+                            if isinstance(part, TextContent) and part.text:
+                                formatted = self._constraints.thinking_template.format(content=part.text.strip())
+                                await _send_filtered(formatted)
+                elif event.type == MessageEventType.THINKING_DELTA and show_thinking:
+                    if not filter_failed:
+                        for part in event.content:
+                            if isinstance(part, TextContent) and part.text:
+                                thinking_buffer.append(part.text)
+                elif event.type == MessageEventType.TOOL_START:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    if self._constraints.show_tool_hints and not filter_failed and not self._has_outbound_text_filter():
+                        hint = tool_hint_message(event.metadata, self._constraints, phase="start")
+                        filtered_hint = self._filter_outbound_text(hint, clean=True)
+                        if filtered_hint is None:
+                            filter_failed = True
+                        elif filtered_hint.strip():
+                            now = time.monotonic()
+                            current_body = self._clean_output("".join(filtered_delta_parts))
+                            display = f"{current_body}\n\n> {filtered_hint.strip()}" if current_body else filtered_hint
+                            if card_supported and (state.track_id is None or now - last_edit_at >= interval):
+                                if await _push_ai_snapshot(display):
+                                    last_edit_at = now
+                            elif not card_supported:
+                                await self._on_tool_start(subject, event)
+                elif event.type == MessageEventType.TOOL_END:
+                    pass
+                elif event.type == MessageEventType.FLUSH:
+                    in_think_tag = False
+                    await _flush_thinking()
+                    await _flush_deltas(reset_stream=True)
+                elif event.type == MessageEventType.MESSAGE:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    await _flush_thinking()
+                    await _flush_deltas(reset_stream=True)
+                    if ev_text:
+                        await _send_filtered(ev_text)
+                    if not filter_failed:
+                        for m in ev_media:
+                            await self.reply_media(subject, m)
+                elif event.type == MessageEventType.ERROR:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    error_text = event.error or "An unexpected error occurred."
+                    if state.track_id:
+                        await self._ai_card_stream_update(state, error_text, failed=True)
+                        state.track_id = None
+                    else:
+                        await _send_filtered(error_text)
+                    break
+                elif event.type == MessageEventType.COMPLETED:
+                    if timeout_guard:
+                        timeout_guard.cancel()
+                    succeeded = True
+                    break
+
+            if succeeded and not filter_failed:
+                tail = self._finish_outbound_text_filter(clean=False)
+                if tail is None:
+                    filter_failed = True
+                elif tail:
+                    filtered_delta_parts.append(tail)
+            elif filter_failed:
+                self._suppress_outbound_text_filter_finish()
+
+            if filter_failed:
+                filtered_delta_parts.clear()
+                thinking_buffer.clear()
+                if state.track_id:
+                    await self._ai_card_put_status(state.track_id, state.body_text, _AI_CARD_STATUS_FINISHED)
+                    state.track_id = None
+                return False
+
+            await _flush_thinking()
+            await _flush_deltas()
+            return succeeded
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Error processing DingTalk stream message: channel=%s session=%s",
+                self.channel_id,
+                message.channel_session_id,
+            )
+            if timeout_guard:
+                timeout_guard.cancel()
+            if state.track_id:
+                await self._ai_card_stream_update(
+                    state,
+                    "An error occurred while processing your message.",
+                    failed=True,
+                )
+                state.track_id = None
+            else:
+                await _send_filtered("An error occurred while processing your message.")
+            if filter_failed:
+                self._suppress_outbound_text_filter_finish()
+            return False
+        finally:
+            self._active_stream_cards.pop(subject.subject_id, None)
+            self._tool_hint_at.pop(subject.subject_id, None)
+            if timeout_guard:
+                timeout_guard.cancel()
+            if events is not None:
+                await close_event_stream(events)
 
     async def _send_media_message(
         self,
@@ -657,6 +1304,10 @@ class DingTalkChannel(BaseChannel):
         webhook_url = raw_payload.get("webhook_url", "")
         if webhook_url:
             metadata["webhook_url"] = webhook_url
+        webhook_expires_at = raw_payload.get("webhook_expires_at")
+        if webhook_expires_at is not None:
+            with contextlib.suppress(ValueError, TypeError):
+                metadata["webhook_expires_at"] = float(webhook_expires_at)
 
         return InboundMessage(
             channel_id=self.channel_id,
@@ -779,9 +1430,11 @@ class DingTalkChannel(BaseChannel):
 
 try:
     from dingtalk_stream import AckMessage as _AckMessage
+    from dingtalk_stream import CallbackHandler as _CallbackHandlerBase
     from dingtalk_stream import ChatbotHandler as _ChatbotHandlerBase
 except ImportError:  # pragma: no cover - dependency declared, kept for import safety
     _AckMessage = None
+    _CallbackHandlerBase = object
     _ChatbotHandlerBase = object
 
 
@@ -823,10 +1476,14 @@ class _DingTalkMessageHandler(_ChatbotHandlerBase):  # type: ignore[misc]
                 "create_at": data.get("createAt"),
             }
 
-            # Extract webhook URL for reply (if present)
+            # Extract webhook URL and expiry timestamp for reply (if present)
             session_webhook = data.get("sessionWebhook", "")
             if session_webhook:
                 raw_payload["webhook_url"] = session_webhook
+            expired_ms = data.get("sessionWebhookExpiredTime")
+            if expired_ms:
+                with contextlib.suppress(ValueError, TypeError):
+                    raw_payload["webhook_expires_at"] = float(expired_ms) / 1000.0
 
             # Dispatch to channel
             self._channel._handle_stream_message(raw_payload)
@@ -838,6 +1495,31 @@ class _DingTalkMessageHandler(_ChatbotHandlerBase):  # type: ignore[misc]
         except Exception:  # pylint: disable=broad-except
             # This is the SDK callback boundary; malformed events must be acknowledged safely.
             logger.exception("Error in DingTalk stream message handler")
+            if _AckMessage is None:
+                return 500, "handler error"
+            return _AckMessage.STATUS_SYSTEM_EXCEPTION, "handler error"
+
+
+class _DingTalkCardCallbackHandler(_CallbackHandlerBase):  # type: ignore[misc]
+    """Callback handler for DingTalk Stream interactive card button events."""
+
+    def __init__(self, channel: DingTalkChannel) -> None:
+        super().__init__()
+        self._channel = channel
+
+    async def process(self, callback: Any) -> tuple[int, Any]:
+        try:
+            data = getattr(callback, "data", None) or {}
+            if isinstance(data, str):
+                data = json.loads(data)
+            if not isinstance(data, dict):
+                data = {}
+            response = self._channel._handle_card_callback(data)
+            if _AckMessage is None:
+                return 200, response
+            return _AckMessage.STATUS_OK, response
+        except Exception:  # pylint: disable=broad-except
+            logger.exception("Error in DingTalk card callback handler")
             if _AckMessage is None:
                 return 500, "handler error"
             return _AckMessage.STATUS_SYSTEM_EXCEPTION, "handler error"
