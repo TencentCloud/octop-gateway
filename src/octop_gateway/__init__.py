@@ -24,6 +24,7 @@ from octop_gateway.group_context import (
     GroupContextConfig,
     GroupContextManager,
     GroupHistoryMode,
+    GroupSessionScope,
     GroupVisibility,
 )
 from octop_gateway.manager import AdmissionHandler, ChannelManager, InboundDispatch
@@ -71,6 +72,7 @@ __all__ = [
     "GroupContextManager",
     "GroupContextMessage",
     "GroupHistoryMode",
+    "GroupSessionScope",
     "GroupVisibility",
     "ImageContent",
     "InboundDispatch",
