@@ -15,7 +15,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from octop_gateway.channel import InboundReceipt
 from octop_gateway.channels.wecom import WeComChannel, WeComConfig
+from octop_gateway.constraints import ChannelConstraints
 from octop_gateway.models import (
     ChannelSubject,
     FileContent,
@@ -100,7 +102,7 @@ class TestWeComChannelUnit:
         assert msg.metadata["response_url"] == "https://qyapi.weixin.qq.com/callback/reply"
 
     def test_parse_inbound_text_with_chat_id(self) -> None:
-        """When chatid is present, session_id is still the connection session."""
+        """When chattype is group and chatid is present, subject_id routes to the group chatid."""
         ch = WeComChannel(processor=_noop_processor, config=_make_config())
         payload = {
             "msgid": "msg_002",
@@ -109,12 +111,73 @@ class TestWeComChannelUnit:
             "from": {"userid": "user_abc"},
             "chattype": "group",
             "chatid": "chat_room_123",
+            "quote": {"text": {"content": "quoted text"}},
         }
         msg = ch.parse_inbound(payload)
 
         assert msg.channel_subject is not None
-        assert msg.channel_subject.subject_id == "user_abc"
+        assert msg.channel_subject.subject_id == "chat_room_123"
+        assert msg.channel_subject.chat_type == "group"
+        assert msg.metadata["sender_id"] == "user_abc"
+        assert msg.metadata["reply_quote_text"] == "quoted text"
         assert msg.text == "group msg"
+        assert ch._is_duplicate("msg_002") is False
+        assert ch._is_duplicate("msg_002") is True
+        assert ch.dropped_duplicate == 1
+
+    @pytest.mark.asyncio
+    async def test_handle_inbound_enforces_group_context_owner_commands(self) -> None:
+        """WeCom WS streaming path enforces group_context owner_commands_only."""
+        from octop_gateway.group_context import GroupContextConfig
+
+        called: list[str] = []
+
+        async def _rec_processor(msg: InboundMessage):
+            called.append(msg.text)
+            yield MessageEvent.delta("ok")
+            yield MessageEvent.completed()
+
+        cfg = WeComConfig(
+            bot_id="b1",
+            secret="s1",
+            group_context=GroupContextConfig(
+                enabled=True,
+                visibility="all",
+                activation="mention",
+                owner_commands_only=True,
+                owner_ids=["owner_1"],
+            ),
+        )
+        ch = WeComChannel(processor=_rec_processor, config=cfg)
+        ws_client = AsyncMock()
+        ws_client.reply_stream = AsyncMock()
+        ch._ws_client = ws_client
+
+        guest_payload = {
+            "msgid": "m1",
+            "msgtype": "text",
+            "text": {"content": "/new"},
+            "from": {"userid": "guest_1"},
+            "chattype": "group",
+            "chatid": "room_1",
+            "_frame": {"req_id": "f1"},
+        }
+        await ch.handle_inbound(guest_payload)
+        assert called == []
+        ws_client.reply_stream.assert_not_awaited()
+
+        owner_payload = {
+            "msgid": "m2",
+            "msgtype": "text",
+            "text": {"content": "/new"},
+            "from": {"userid": "owner_1"},
+            "chattype": "group",
+            "chatid": "room_1",
+            "_frame": {"req_id": "f2"},
+        }
+        await ch.handle_inbound(owner_payload)
+        assert called == ["/new"]
+        ws_client.reply_stream.assert_awaited()
 
     def test_parse_inbound_returns_existing(self) -> None:
         """Passing an InboundMessage directly returns it unchanged."""
@@ -314,9 +377,38 @@ class _FakeWSClient:
     def __init__(self) -> None:
         self.calls: list[dict] = []
         self.media_replies: list[tuple[dict, str, str]] = []
+        self.combined: list[dict] = []
+        self.template_cards: list[tuple[dict, dict]] = []
+        self.proactive_messages: list[tuple[str, dict]] = []
 
     async def reply_stream(self, *, frame, stream_id, content, finish):
-        self.calls.append({"content": content, "finish": finish, "stream_id": stream_id})
+        self.calls.append({"content": content, "finish": finish, "stream_id": stream_id, "frame": frame})
+
+    async def reply_stream_with_card(
+        self,
+        frame,
+        stream_id,
+        content,
+        finish=False,
+        *,
+        template_card=None,
+        **_kwargs,
+    ):
+        self.combined.append(
+            {
+                "content": content,
+                "finish": finish,
+                "stream_id": stream_id,
+                "template_card": template_card,
+                "frame": frame,
+            }
+        )
+
+    async def reply_template_card(self, frame, card):
+        self.template_cards.append((frame, card))
+
+    async def send_message(self, chatid, body):
+        self.proactive_messages.append((chatid, body))
 
     async def upload_media(self, data, *, type, filename):
         return {"media_id": "MEDIA_FROM_EVENT"}
@@ -325,7 +417,7 @@ class _FakeWSClient:
         self.media_replies.append((frame, media_type, media_id))
 
 
-def _make_stream_payload(ws: _FakeWSClient) -> dict:
+def _make_stream_payload(ws: _FakeWSClient, *, content: str = "hello") -> dict:
     """Build the dict shape WeComChannel.parse_inbound expects.
 
     The channel injects ``self._ws_client`` into metadata, so callers must
@@ -335,7 +427,7 @@ def _make_stream_payload(ws: _FakeWSClient) -> dict:
         "msgid": "m1",
         "msgtype": "text",
         "from": {"userid": "user_001"},
-        "text": {"content": "hello"},
+        "text": {"content": content},
         "_frame": {"body": {}},
     }
 
@@ -506,3 +598,533 @@ class TestWeComStreamConstraints:
         assert ws.calls
         assert ws.calls[-1]["finish"] is True
         assert ws.calls[-1]["content"] == "__ERROR_PLACEHOLDER__"
+
+    @pytest.mark.asyncio
+    async def test_approval_card_finishes_the_open_stream(self) -> None:
+        """Pausing for approval must finish the open stream via reply_stream and push the card via send_message.
+
+        WeCom WebSocket ``aibot_respond_msg`` does not support ``stream_with_template_card``.
+        """
+        card = {"card_type": "button_interaction", "task_id": "hitl-1"}
+
+        async def pauses(msg: InboundMessage):
+            yield MessageEvent.delta("先看一下")
+            live = msg.channel_subject
+            assert live is not None
+            # The saved session used for the card does not keep the callback frame.
+            saved = ChannelSubject(subject_id=live.subject_id, metadata={})
+            sent = await ch.send_approval_card(saved, card)
+            assert sent is True
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=pauses, config=_make_config())
+        ch._constraints.reply_timeout = 0
+        ch._constraints.timeout_strategy = "none"
+
+        async def _noop() -> None:
+            return None
+
+        ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+        ws = _FakeWSClient()
+        ch._ws_client = ws
+        frame = {"headers": {"req_id": "req-approval"}, "body": {}}
+        await ch.handle_inbound(_make_stream_payload(ws) | {"_frame": frame})
+
+        assert len(ws.calls) == 2
+        assert ws.calls[0]["finish"] is False
+        assert "先看一下" in ws.calls[0]["content"]
+        assert ws.calls[1]["finish"] is True
+        assert "先看一下" in ws.calls[1]["content"]
+        assert ws.calls[1]["stream_id"] == ws.calls[0]["stream_id"]
+        assert ws.calls[1]["frame"] is frame
+        assert ws.combined == []
+        assert ws.template_cards == []
+        assert ws.proactive_messages == [
+            ("user_001", {"msgtype": "template_card", "template_card": card}),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_approval_card_before_stream_opens_replies_on_active_frame(self) -> None:
+        """Whitespace-only output after <think> stripping must not open an empty bubble;
+        the approval card replies directly on the active callback frame without a trailing '✅'.
+        """
+        card = {"card_type": "button_interaction", "task_id": "hitl-direct"}
+
+        async def pauses_immediately(msg: InboundMessage):
+            yield MessageEvent.typing()
+            yield MessageEvent.delta("<think>checking disk</think>\n\n\n")
+            live = msg.channel_subject
+            assert live is not None
+            saved = ChannelSubject(subject_id=live.subject_id, metadata={})
+            sent = await ch.send_approval_card(saved, card)
+            assert sent is True
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=pauses_immediately, config=_make_config())
+        ch._constraints.reply_timeout = 0
+        ch._constraints.timeout_strategy = "none"
+
+        async def _noop() -> None:
+            return None
+
+        ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+        ws = _FakeWSClient()
+        ch._ws_client = ws
+        frame = {"headers": {"req_id": "req-direct"}, "body": {}}
+        receipt = await ch.dispatch_inbound(_make_stream_payload(ws) | {"_frame": frame})
+
+        assert receipt.delivered is True
+        assert ws.calls == []
+        assert ws.combined == []
+        assert ws.proactive_messages == []
+        assert ws.template_cards == [(frame, card)]
+
+    @pytest.mark.asyncio
+    async def test_approval_card_without_stream_uses_template_card(self) -> None:
+        ch = WeComChannel(processor=_noop_processor, config=_make_config())
+        ws = _FakeWSClient()
+        ch._ws_client = ws
+        frame = {"headers": {"req_id": "req-plain"}}
+        subject = ChannelSubject(
+            subject_id="user_001",
+            metadata={"_frame": frame},
+        )
+        sent = await ch.send_approval_card(subject, {"task_id": "hitl-2"})
+        assert sent is True
+        assert ws.template_cards == [(frame, {"task_id": "hitl-2"})]
+        assert ws.combined == []
+
+
+class TestWeComDispatchProtection:
+    """Real WeComChannel WebSocket streaming tests for InboundReceipt protection."""
+
+    @staticmethod
+    def _configure_channel(ch: WeComChannel, *, show_thinking: bool = False) -> _FakeWSClient:
+        ch._constraints.reply_timeout = 0
+        ch._constraints.timeout_strategy = "none"
+        ch._constraints.show_thinking = show_thinking
+
+        async def _noop() -> None:
+            return None
+
+        ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+        ws = _FakeWSClient()
+        ch._ws_client = ws
+        return ws
+
+    @pytest.mark.asyncio
+    async def test_websocket_inbound_invokes_input_filter_exactly_once(self) -> None:
+        processor_calls: list[str] = []
+
+        async def processor(msg: InboundMessage):
+            processor_calls.append(msg.text)
+            yield MessageEvent.delta("admitted reply")
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=processor, config=_make_config())
+        ws = self._configure_channel(ch)
+
+        filter_calls = 0
+
+        def one_shot_filter(_msg: InboundMessage) -> bool:
+            nonlocal filter_calls
+            filter_calls += 1
+            return filter_calls == 1
+
+        receipt = await ch.dispatch_inbound(
+            _make_stream_payload(ws, content="ping"),
+            receipt=InboundReceipt(input_filter=one_shot_filter),
+        )
+
+        assert filter_calls == 1
+        assert processor_calls == ["ping"]
+        assert ws.calls
+        assert ws.calls[-1]["finish"] is True
+        assert ws.calls[-1]["content"] == "admitted reply"
+        assert receipt.delivered is True
+
+        # Rejecting input_filter must skip processing and streaming completely.
+        ws2 = self._configure_channel(ch)
+        rejected_calls = 0
+
+        def reject_filter(_msg: InboundMessage) -> bool:
+            nonlocal rejected_calls
+            rejected_calls += 1
+            return False
+
+        receipt2 = await ch.dispatch_inbound(
+            _make_stream_payload(ws2, content="blocked"),
+            receipt=InboundReceipt(input_filter=reject_filter),
+        )
+        assert rejected_calls == 1
+        assert processor_calls == ["ping"]
+        assert ws2.calls == []
+        assert receipt2.attempted is False
+        assert receipt2.delivered is False
+
+    @pytest.mark.asyncio
+    async def test_empty_text_filter_suppresses_stream_and_checkmark_fallback(self) -> None:
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.delta("secret")
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=processor, config=_make_config())
+        ws = self._configure_channel(ch)
+
+        receipt = await ch.dispatch_inbound(
+            _make_stream_payload(ws),
+            receipt=InboundReceipt(text_filter=lambda _text: ""),
+        )
+
+        assert ws.calls == []
+        assert receipt.attempted is False
+        assert receipt.delivered is False
+
+    @pytest.mark.asyncio
+    async def test_raising_and_non_string_text_filter_fail_closed(self) -> None:
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.delta("first ")
+            yield MessageEvent.delta("second")
+            yield MessageEvent.completed()
+
+        finish_calls: list[bool] = []
+
+        def raising_filter(_text: str) -> str:
+            raise RuntimeError("boom")
+
+        ch = WeComChannel(processor=processor, config=_make_config())
+        ws = self._configure_channel(ch)
+        receipt = await ch.dispatch_inbound(
+            _make_stream_payload(ws),
+            receipt=InboundReceipt(
+                text_filter=raising_filter,
+                text_filter_finish=lambda: finish_calls.append(True) or "tail",
+            ),
+        )
+        assert ws.calls == []
+        assert finish_calls == []
+        assert receipt.attempted is False
+        assert receipt.delivered is False
+
+        # Non-string return also fails closed without leaking raw text.
+        ws2 = self._configure_channel(ch)
+        receipt2 = await ch.dispatch_inbound(
+            _make_stream_payload(ws2),
+            receipt=InboundReceipt(text_filter=lambda _text: None),  # type: ignore[arg-type, return-value]
+        )
+        assert ws2.calls == []
+        assert receipt2.attempted is False
+        assert receipt2.delivered is False
+
+        # Failure on a later chunk closes the open stream without leaking raw chunk 2.
+        ws3 = self._configure_channel(ch)
+        seen = 0
+
+        def fail_on_second(text: str) -> str:
+            nonlocal seen
+            seen += 1
+            if seen == 2:
+                raise RuntimeError("second chunk boom")
+            return text.upper()
+
+        await ch.dispatch_inbound(
+            _make_stream_payload(ws3),
+            receipt=InboundReceipt(text_filter=fail_on_second),
+        )
+        assert len(ws3.calls) == 2
+        assert (ws3.calls[0]["content"], ws3.calls[0]["finish"]) == ("FIRST ", False)
+        assert (ws3.calls[1]["content"], ws3.calls[1]["finish"]) == ("FIRST ", True)
+
+    @pytest.mark.asyncio
+    async def test_stateful_incremental_filter_sees_each_chunk_once_and_flushes_tail(self) -> None:
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.delta("one ")
+            yield MessageEvent.delta("two")
+            yield MessageEvent.text("one two three")
+            yield MessageEvent.completed()
+
+        seen_chunks: list[str] = []
+        finish_calls: list[bool] = []
+
+        def stateful_filter(chunk: str) -> str:
+            seen_chunks.append(chunk)
+            return chunk.upper()
+
+        def finish_filter() -> str:
+            finish_calls.append(True)
+            return " [DONE]"
+
+        ch = WeComChannel(processor=processor, config=_make_config())
+        ws = self._configure_channel(ch)
+
+        receipt = await ch.dispatch_inbound(
+            _make_stream_payload(ws),
+            receipt=InboundReceipt(text_filter=stateful_filter, text_filter_finish=finish_filter),
+        )
+
+        assert seen_chunks == ["one ", "two", " three"]
+        assert finish_calls == [True]
+        assert [c["content"] for c in ws.calls] == ["ONE ", "ONE TWO THREE [DONE]"]
+        assert ws.calls[-1]["finish"] is True
+        assert receipt.attempted is True
+        assert receipt.delivered is True
+
+    @pytest.mark.asyncio
+    async def test_suppress_thinking_hides_thinking_without_mutating_channel(self) -> None:
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.thinking_delta("secret thought")
+            yield MessageEvent.thinking("more secret")
+            yield MessageEvent.delta("<think>inline secret</think>final answer")
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=processor, config=_make_config())
+        ws = self._configure_channel(ch, show_thinking=True)
+
+        receipt = await ch.dispatch_inbound(
+            _make_stream_payload(ws),
+            receipt=InboundReceipt(suppress_thinking=True),
+        )
+
+        assert all("secret" not in c["content"] for c in ws.calls)
+        assert (ws.calls[-1]["content"], ws.calls[-1]["finish"]) == ("final answer", True)
+        assert ch._constraints.show_thinking is True
+        assert receipt.delivered is True
+
+    @pytest.mark.asyncio
+    async def test_cancelled_stream_restores_persistent_settings_for_next_dispatch(self) -> None:
+        import asyncio as _asyncio
+
+        started = _asyncio.Event()
+        release = _asyncio.Event()
+        call_index = 0
+
+        async def processor(_msg: InboundMessage):
+            nonlocal call_index
+            call_index += 1
+            if call_index == 1:
+                yield MessageEvent.thinking_delta("hidden during cancel")
+                started.set()
+                await release.wait()
+                yield MessageEvent.delta("never reached")
+                yield MessageEvent.completed()
+            else:
+                yield MessageEvent.thinking_delta("restored thought")
+                yield MessageEvent.delta("restored answer")
+                yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=processor, config=_make_config())
+        ws = self._configure_channel(ch, show_thinking=True)
+
+        task = _asyncio.create_task(
+            ch.dispatch_inbound(
+                _make_stream_payload(ws, content="first"),
+                receipt=InboundReceipt(suppress_thinking=True, text_filter=lambda _text: ""),
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(_asyncio.CancelledError):
+            await task
+
+        assert ws.calls == []
+        assert ch._constraints.show_thinking is True
+
+        next_receipt = await ch.dispatch_inbound(_make_stream_payload(ws, content="second"))
+        assert any("restored thought" in c["content"] for c in ws.calls)
+        assert (ws.calls[-1]["content"], ws.calls[-1]["finish"]) == ("restored answer", True)
+        assert next_receipt.delivered is True
+
+
+@pytest.mark.asyncio
+async def test_wecom_event_click_becomes_approve() -> None:
+    """Official callbacks use msgtype=event, not msgtype=template_card_event."""
+    channel = WeComChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    await channel._on_message(
+        {
+            "body": {
+                "msgid": "msg-click-1",
+                "msgtype": "event",
+                "from": {"userid": "zhangsan"},
+                "chattype": "single",
+                "event": {
+                    "eventtype": "template_card_event",
+                    "template_card_event": {
+                        "card_type": "button_interaction",
+                        "event_key": "approve",
+                        "task_id": "pend1",
+                    },
+                },
+            }
+        }
+    )
+    assert len(queued) == 1
+    assert queued[0]["text"]["content"] == "/approve pend1"
+    assert queued[0]["from"]["userid"] == "zhangsan"
+
+
+@pytest.mark.asyncio
+async def test_wecom_nested_event_click_keeps_original_session() -> None:
+    """Official event callbacks may put routing fields under body.event."""
+    channel = WeComChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    await channel._on_message(
+        {
+            "body": {
+                "msgid": "msg-click-nested",
+                "msgtype": "event",
+                "event": {
+                    "eventtype": "template_card_event",
+                    "from": {"userid": "zhangsan"},
+                    "chattype": "single",
+                    "chatid": "zhangsan",
+                    "response_url": "https://example.invalid/reply",
+                    "template_card_event": {
+                        "card_type": "button_interaction",
+                        "event_key": "allow_all",
+                        "task_id": "pend1",
+                    },
+                },
+            }
+        }
+    )
+    assert len(queued) == 1
+    assert queued[0]["text"]["content"] == "/approve pend1 all"
+    assert queued[0]["from"]["userid"] == "zhangsan"
+    assert queued[0]["chatid"] == "zhangsan"
+    assert "_frame" not in queued[0]
+    inbound = channel.parse_inbound(queued[0])
+    assert "_frame" not in inbound.metadata
+    assert inbound.channel_subject is not None
+    assert inbound.channel_subject.subject_id == "zhangsan"
+
+
+@pytest.mark.asyncio
+async def test_wecom_click_replaces_buttons_with_unclickable_text() -> None:
+    """After a click the card is updated so the original buttons cannot fire again."""
+    channel = WeComChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    updated: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+
+    class _Client:
+        async def update_template_card(self, _frame: dict[str, object], card: dict[str, object]) -> None:
+            updated.append(card)
+
+    channel._ws_client = _Client()
+    frame = {
+        "cmd": "aibot_event_callback",
+        "headers": {"req_id": "req-1"},
+        "body": {
+            "msgid": "msg-click-retire",
+            "msgtype": "event",
+            "from": {"userid": "zhangsan"},
+            "chattype": "single",
+            "event": {
+                "eventtype": "template_card_event",
+                "template_card_event": {
+                    "card_type": "button_interaction",
+                    "event_key": "allow_all",
+                    "task_id": "pend1",
+                },
+            },
+        },
+    }
+    await channel._on_message(frame)
+    assert queued[0]["text"]["content"] == "/approve pend1 all"
+    assert updated[0]["replace_text"] == "已放通所有"
+    assert updated[0]["card_type"] == "button_interaction"
+    assert [button["key"] for button in updated[0]["button_list"]] == ["settled"]
+
+    frame["body"]["msgid"] = "msg-click-retire-again"
+    frame["body"]["event"]["template_card_event"]["event_key"] = "approve"
+    await channel._on_message(frame)
+    assert len(queued) == 1
+
+
+@pytest.mark.asyncio
+async def test_wecom_subscribes_to_sdk_card_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clicks arrive as event.template_card_event. The short name never fires."""
+    subscribed: list[str] = []
+
+    class _Client:
+        def __init__(self, **_kwargs: object) -> None:
+            return None
+
+        def on(self, name: str, _handler: object) -> None:
+            subscribed.append(name)
+
+        async def connect(self) -> None:
+            return None
+
+    import wecom_aibot_sdk
+
+    monkeypatch.setattr(wecom_aibot_sdk, "WSClient", _Client)
+    channel = WeComChannel(processor=_noop_processor, config=_make_config())
+    await channel.start()
+    assert "event.template_card_event" in subscribed
+
+
+@pytest.mark.asyncio
+async def test_proactive_post_approval_throttles_tool_hints_and_skips_tool_end() -> None:
+    """Post-approval turns without a callback frame coalesce rapid tool hints and drop TOOL_END."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.text("已批准。")
+        yield MessageEvent.tool_start("bash", tool_hint_text="🔧 调用 bash")
+        yield MessageEvent.tool_end("bash")
+        yield MessageEvent.tool_start("read_file", tool_hint_text="🔧 调用 read_file")
+        yield MessageEvent.tool_end("read_file")
+        yield MessageEvent.delta("最终检查结果。")
+        yield MessageEvent.completed()
+
+    constraints = ChannelConstraints(
+        reply_timeout=0,
+        send_rate_limit=None,
+        tool_hint_throttle=6.0,
+        show_tool_hints=True,
+    )
+    channel = WeComChannel(processor=_processor, config=_make_config(), constraints=constraints)
+    sent: list[tuple[str, dict[str, object]]] = []
+
+    class _Client:
+        async def send_message(self, chat_id: str, body: dict[str, object]) -> None:
+            sent.append((chat_id, body))
+
+    channel._ws_client = _Client()
+    await channel.handle_inbound(
+        {
+            "msgid": "card:pend1:approve",
+            "msgtype": "text",
+            "chattype": "single",
+            "from": {"userid": "zhangsan"},
+            "text": {"content": "/approve pend1"},
+            "_proactive_reply": True,
+        }
+    )
+
+    texts = [str((body.get("markdown") or {}).get("content") or "") for _, body in sent]  # type: ignore[union-attr]
+    assert texts == ["已批准。", "🔧 调用 bash", "最终检查结果。"]
+
+
+@pytest.mark.asyncio
+async def test_proactive_send_splits_oversized_markdown() -> None:
+    """Proactive send_message splits Markdown exceeding WeCom's 4096-byte payload limit."""
+    channel = WeComChannel(processor=_noop_processor, config=_make_config())
+    sent: list[str] = []
+
+    class _Client:
+        async def send_message(self, _chat_id: str, body: dict[str, object]) -> None:
+            md = body.get("markdown")
+            if isinstance(md, dict):
+                sent.append(str(md.get("content") or ""))
+
+    channel._ws_client = _Client()
+    huge = "```bash\n" + "\n".join(f"echo line_{i}_中文内容测试" for i in range(220)) + "\n```"
+    await channel._send_text(ChannelSubject(subject_id="zhangsan"), huge)
+
+    assert len(sent) >= 2
+    assert all(len(chunk.encode("utf-8")) <= 4096 for chunk in sent)
+    assert all(chunk.count("```") % 2 == 0 for chunk in sent)

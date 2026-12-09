@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from octop_gateway.models import (
@@ -19,6 +20,28 @@ from octop_gateway.models import (
 )
 
 logger = logging.getLogger(__name__)
+STREAM_CLOSE_TIMEOUT = 5.0
+
+
+async def close_event_stream(stream: AsyncIterator[Any]) -> None:
+    """Run an event producer's finalizers without waiting for another event.
+
+    ERROR is terminal. Explicit close preserves host cleanup when the consumer
+    stops at ERROR; a stalled finalizer is cancelled after five seconds. The
+    caller must release local running/typing state in its own finally block.
+    Iterators without an optional ``aclose`` need no explicit close.
+    """
+    close = getattr(stream, "aclose", None)
+    if close is None:
+        return
+    try:
+        async with asyncio.timeout(STREAM_CLOSE_TIMEOUT):
+            await close()
+    except TimeoutError:
+        logger.warning("Event stream cleanup timed out")
+    except Exception:
+        logger.exception("Event stream cleanup failed")
+
 
 _MEDIA_TYPES = frozenset({ContentType.IMAGE, ContentType.VIDEO, ContentType.AUDIO, ContentType.FILE})
 
@@ -78,8 +101,13 @@ def merge_messages(messages: list[InboundMessage]) -> InboundMessage:
     merged_content: list[ContentPart] = []
     merged_meta: dict[str, Any] = dict(messages[0].metadata)
     earliest_ts = messages[0].timestamp
+    allowed_tools: set[str] | None = None
 
     for msg in messages:
+        if msg.allowed_tools is not None:
+            allowed_tools = (
+                set(msg.allowed_tools) if allowed_tools is None else allowed_tools.intersection(msg.allowed_tools)
+            )
         merged_content.extend(msg.content)
         earliest_ts = min(earliest_ts, msg.timestamp)
         # Merge metadata (later messages may add keys)
@@ -92,6 +120,7 @@ def merge_messages(messages: list[InboundMessage]) -> InboundMessage:
             "content": merged_content,
             "metadata": merged_meta,
             "timestamp": earliest_ts,
+            "allowed_tools": sorted(allowed_tools) if allowed_tools is not None else None,
         }
     )
 
@@ -158,3 +187,55 @@ class Debouncer:
     def pending_keys(self) -> list[str]:
         """Return list of keys with pending items."""
         return [k for k, v in self._buffers.items() if v]
+
+
+_FENCE_MARKER_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def split_markdown_chunks(text: str, limit: int) -> list[str]:
+    """Split *text* into chunks up to *limit* chars while balancing code fences."""
+    if not text:
+        return []
+    if limit <= 0 or len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    open_fence: str | None = None
+
+    while remaining:
+        prefix = f"{open_fence}\n" if open_fence else ""
+        close_overhead = 4 if open_fence else 0
+        budget = limit - len(prefix) - close_overhead
+        if budget < 32:
+            budget = max(16, limit - len(prefix))
+
+        if len(remaining) <= limit - len(prefix):
+            chunk_body = remaining
+            remaining = ""
+        else:
+            window = remaining[:budget]
+            cut = window.rfind("\n")
+            if cut < budget // 3:
+                cut = window.rfind(" ")
+            if cut <= 0:
+                cut = budget
+            chunk_body = remaining[:cut]
+            remaining = remaining[cut:].lstrip("\n")
+
+        for line in chunk_body.splitlines():
+            match = _FENCE_MARKER_RE.match(line.strip())
+            if match:
+                marker = match.group(1)[:3]
+                if open_fence is None:
+                    open_fence = line.strip()
+                elif open_fence.startswith(marker):
+                    open_fence = None
+
+        full_chunk = f"{prefix}{chunk_body}"
+        if open_fence and remaining:
+            close_marker = "~~~" if open_fence.startswith("~") else "```"
+            full_chunk = f"{full_chunk}\n{close_marker}"
+        chunks.append(full_chunk)
+
+    return chunks

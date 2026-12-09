@@ -287,6 +287,7 @@ class TestQQChannelUnit:
 
     def test_parse_inbound_with_at_mention(self) -> None:
         ch = QQChannel(processor=_noop_processor, config=_make_config())
+        ch._bot_user_id = "12345"
         payload = {
             "t": "AT_MESSAGE_CREATE",
             "d": {
@@ -301,24 +302,27 @@ class TestQQChannelUnit:
         assert "what is the weather" in msg.text
         assert "<@!" not in msg.text  # @mention stripped
 
-    def test_parse_inbound_with_image_tag(self) -> None:
+    def test_parse_inbound_ignores_inline_media_tags_in_chat_text(self) -> None:
         ch = QQChannel(processor=_noop_processor, config=_make_config())
+        raw = (
+            'look at this <qqimg src="https://example.com/img.png"> '
+            '<qqvideo src="https://example.com/v.mp4"> '
+            '<qqaudio src="https://example.com/a.mp3"> '
+            '<qqfile src="https://example.com/f.pdf">'
+        )
         payload = {
             "t": "C2C_MESSAGE_CREATE",
             "d": {
                 "id": "msg_003",
-                "content": 'look at this <qqimg src="https://example.com/img.png">',
+                "content": raw,
                 "author": {"user_openid": "user_img"},
             },
         }
         msg = ch.parse_inbound(payload)
-        # Should have text + image
-        has_image = any(isinstance(p, ImageContent) for p in msg.content)
-        assert has_image
-        # Text should have the tag stripped
-        text_parts = [p for p in msg.content if isinstance(p, TextContent)]
-        if text_parts:
-            assert "<qqimg" not in text_parts[0].text
+        assert msg.has_media is False
+        assert len(msg.content) == 1
+        assert isinstance(msg.content[0], TextContent)
+        assert msg.content[0].text == raw
 
     def test_parse_inbound_with_attachments(self) -> None:
         ch = QQChannel(processor=_noop_processor, config=_make_config())
@@ -434,7 +438,7 @@ class TestQQChannelUnit:
             "t": "GROUP_AT_MESSAGE_CREATE",
             "d": {
                 "id": "msg_quote",
-                "content": "<@!99999> summarize this",
+                "content": "summarize this",
                 "author": {"member_openid": "member_1"},
                 "group_openid": "group_open_abc",
                 "message_scene": {"ext": ["msg_idx=current", "ref_msg_idx=previous"]},
@@ -457,7 +461,8 @@ class TestQQChannelUnit:
 
         msg = ch.parse_inbound(payload)
 
-        assert "[quoted message: quarterly report]" in msg.text
+        assert msg.text == "summarize this"
+        assert msg.metadata["reply_quote_text"] == "quarterly report"
         files = [part for part in msg.content if isinstance(part, FileContent)]
         assert len(files) == 1
         assert files[0].filename == "report.pdf"
@@ -540,6 +545,64 @@ class TestQQChannelUnit:
         assert msg.metadata["sender_id"] == "member_2"
         assert msg.metadata["sender_name"] == "Alice"
         assert msg.metadata["bot_mentioned"] is False
+        assert msg.metadata["has_mentions"] is False
+
+    def test_full_group_message_about_another_member_is_not_a_bot_mention(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        ch._bot_user_id = "bot_openid"
+        payload = {
+            "t": "GROUP_MESSAGE_CREATE",
+            "d": {
+                "id": "msg_other_mention",
+                "content": "<@other_openid> please help",
+                "author": {"member_openid": "member_2"},
+                "group_openid": "group_open_abc",
+                "mentions": [{"id": "other_openid"}],
+            },
+        }
+        msg = ch.parse_inbound(payload)
+        assert msg.metadata["has_mentions"] is True
+        assert msg.metadata["bot_mentioned"] is False
+        assert msg.text == "<@other_openid> please help"
+
+    @pytest.mark.asyncio
+    async def test_ready_identity_matches_self_without_confusing_app_id(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        await ch._handle_op(
+            _SentWS(),
+            0,
+            {"op": 0, "t": "READY", "d": {"session_id": "session", "user": {"id": "bot_openid"}}},
+        )
+        self_mention = ch.parse_inbound(
+            {
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "content": "<@other_openid> <@bot_openid> hello",
+                    "mentions": [{"id": "other_openid"}, {"id": "bot_openid"}],
+                    "author": {"member_openid": "member_2"},
+                    "group_openid": "group_open_abc",
+                },
+            }
+        )
+        assert ch._bot_user_id == "bot_openid"
+        assert self_mention.metadata["bot_mentioned"] is True
+        assert self_mention.metadata["has_mentions"] is True
+        assert self_mention.text == "<@other_openid> hello"
+
+        app_id_mention = ch.parse_inbound(
+            {
+                "t": "GROUP_MESSAGE_CREATE",
+                "d": {
+                    "content": f"<@{_QQ_APP_ID}> hello",
+                    "mentions": [{"id": _QQ_APP_ID}],
+                    "author": {"member_openid": "member_2"},
+                    "group_openid": "group_open_abc",
+                },
+            }
+        )
+        assert app_id_mention.metadata["has_mentions"] is True
+        assert app_id_mention.metadata["bot_mentioned"] is False
+        assert app_id_mention.text == f"<@{_QQ_APP_ID}> hello"
 
     @pytest.mark.asyncio
     async def test_group_context_only_invokes_processor_on_mention(self) -> None:
@@ -900,6 +963,50 @@ class TestQQMsgSeq:
         assert payload["msg_id"] == "test123"
 
     @pytest.mark.asyncio
+    async def test_rejected_passive_reply_is_resent_proactively(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        captured_payloads: list[dict] = []
+
+        class _FakeResp:
+            def __init__(self, status: int) -> None:
+                self.status = status
+
+            async def text(self) -> str:
+                return '{"code":40034014}' if self.status == 400 else '{"id":"ok"}'
+
+            async def __aenter__(self) -> _FakeResp:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        calls = 0
+
+        class _FakeSession:
+            def post(self, url: str, **kw: object) -> _FakeResp:
+                del url
+                nonlocal calls
+                calls += 1
+                payload = kw.get("json")
+                assert isinstance(payload, dict)
+                captured_payloads.append(payload)
+                return _FakeResp(400 if calls == 1 else 200)
+
+            @property
+            def closed(self) -> bool:
+                return False
+
+        ch._http = _FakeSession()  # type: ignore[assignment]
+        ch._access_token = "fake_token"
+        ch._token_expires_at = 9999999999.0
+        ch._token_refresh_at = 9999999999.0
+        meta = {"msg_type": "c2c", "msg_id": "not-a-qq-message", "user_openid": "user_open_1"}
+        await ch._send_text(_qq_subject("user_open_1", **meta), "continued")
+        assert captured_payloads[0]["msg_id"] == "not-a-qq-message"
+        assert "msg_id" not in captured_payloads[1]
+        assert captured_payloads[1]["markdown"]["content"] == "continued"
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("msg_type", "metadata_key", "subject_id"),
         [
@@ -971,7 +1078,7 @@ class TestQQMsgSeq:
                 return self._status
 
             async def text(self):
-                return '{"id":"ok"}'
+                return '{"code":304036}' if self._status == 400 else '{"id":"ok"}'
 
             async def __aenter__(self):
                 return self
@@ -1490,3 +1597,526 @@ class TestQQInvalidSessionRecovery:
         assert ch._session_id_ws == "active_session"
         assert ch._last_sequence == 123
         assert ch._force_token_refresh is False
+
+
+class TestQQMediaFetchIntegrity:
+    """Verify QQChannel.fetch_remote_media integrity checks, retries, and URL drop."""
+
+    @staticmethod
+    def _setup_http(
+        ch: QQChannel,
+        responses: list[object],
+        seen_headers: list[dict[str, str]] | None = None,
+    ) -> list[str]:
+        calls: list[str] = []
+        queue = list(responses)
+
+        class _Http:
+            closed = False
+
+            def get(
+                self,
+                url: str,
+                headers: dict[str, str] | None = None,
+                *,
+                allow_redirects: bool = True,
+            ):
+                assert allow_redirects is False
+                if seen_headers is not None:
+                    seen_headers.append(dict(headers or {}))
+                calls.append(url)
+                nxt = queue.pop(0)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+        ch._http = _Http()  # type: ignore[assignment]
+        ch._access_token = "tok"
+        ch._token_expires_at = 9999999999.0
+        ch._token_refresh_at = 9999999999.0
+        return calls
+
+    @staticmethod
+    def _resp(
+        *,
+        status: int = 200,
+        body: bytes = b"ok",
+        content_type: str = "image/jpeg",
+        content_length: int | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> object:
+        class _Resp:
+            def __init__(self) -> None:
+                self.status = status
+                self.content_type = content_type
+                self.content_length = content_length
+                self.headers = headers or {}
+
+            def raise_for_status(self) -> None:
+                if self.status >= 400:
+                    raise RuntimeError(f"HTTP {self.status}")
+
+            async def read(self) -> bytes:
+                return body
+
+            async def __aenter__(self) -> _Resp:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        return _Resp()
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_retries_truncated_payload_and_succeeds(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import octop_gateway.channels.qq.channel as qq_mod
+
+        monkeypatch.setattr(qq_mod, "_MEDIA_FETCH_RETRY_DELAY_S", 0.0)
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        calls = self._setup_http(
+            ch,
+            [
+                self._resp(body=b"short", content_length=10, content_type="image/jpeg"),
+                self._resp(body=b"0123456789", content_length=10, content_type="image/jpeg"),
+            ],
+        )
+
+        data, mime = await ch.fetch_remote_media("https://cdn.qq.com/pic.jpg")
+        assert data == b"0123456789"
+        assert mime == "image/jpeg"
+        assert len(calls) == 2
+
+    @pytest.mark.asyncio
+    async def test_persist_media_drops_url_after_repeated_content_length_error(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import aiohttp
+        from aiohttp import http_exceptions
+
+        import octop_gateway.channels.qq.channel as qq_mod
+        from octop_gateway.media import FileSystemMediaBackend
+
+        monkeypatch.setattr(qq_mod, "_MEDIA_FETCH_RETRY_DELAY_S", 0.0)
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        ch.set_media_backend(FileSystemMediaBackend(tmp_path))
+        err = aiohttp.ClientPayloadError("ContentLengthError: received 491520 of 1095644 bytes")
+        err.__cause__ = http_exceptions.ContentLengthError("Not enough data")
+        calls = self._setup_http(ch, [err, err])
+
+        part = ImageContent(url="https://cdn.qq.com/broken.jpg", mime_type="image/jpeg")
+        await ch._persist_media_part(part, 0, 12345)
+
+        assert len(calls) == 2
+        assert part.local_path is None
+        assert part.url == ""
+        assert list(tmp_path.rglob("*")) == []
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_allows_gzip_response_longer_than_content_length(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        self._setup_http(
+            ch,
+            [
+                self._resp(
+                    body=b"decompressed-bytes-longer-than-wire",
+                    content_length=10,
+                    content_type="image/png",
+                    headers={"Content-Encoding": "gzip"},
+                )
+            ],
+        )
+
+        data, mime = await ch.fetch_remote_media("https://cdn.qq.com/compressed.png")
+        assert data == b"decompressed-bytes-longer-than-wire"
+        assert mime == "image/png"
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_401_does_not_refresh_token(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        token_spy = AsyncMock(return_value="fresh-tok")
+        ch._ensure_access_token = token_spy  # type: ignore[method-assign]
+        self._setup_http(ch, [self._resp(status=401, body=b"unauthorized")])
+
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            await ch.fetch_remote_media("https://cdn.qq.com/retry.png")
+
+        token_spy.assert_not_awaited()
+        assert ch._access_token == "tok"
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_rejects_html_error_page_for_image_url(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import aiohttp
+
+        import octop_gateway.channels.qq.channel as qq_mod
+
+        monkeypatch.setattr(qq_mod, "_MEDIA_FETCH_RETRY_DELAY_S", 0.0)
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        self._setup_http(
+            ch,
+            [
+                self._resp(body=b"<html>error</html>", content_type="text/html"),
+                self._resp(body=b"<html>error</html>", content_type="text/html"),
+            ],
+        )
+
+        with pytest.raises(aiohttp.ClientPayloadError, match="Unexpected non-image"):
+            await ch.fetch_remote_media("https://cdn.qq.com/expired.jpg")
+
+    @pytest.mark.asyncio
+    async def test_handle_inbound_inline_chat_tags_do_not_fetch_or_leak_token(self, tmp_path) -> None:
+        from octop_gateway.media import FileSystemMediaBackend
+
+        cfg = _make_config()
+        cfg.c2c_streaming = False
+        ch = QQChannel(processor=_noop_processor, config=cfg)
+        ch.set_media_backend(FileSystemMediaBackend(tmp_path))
+        seen_headers: list[dict[str, str]] = []
+        calls = self._setup_http(ch, [], seen_headers=seen_headers)
+        token_spy = AsyncMock(return_value="live-oauth-token")
+        ch._ensure_access_token = token_spy  # type: ignore[method-assign]
+
+        await ch.handle_inbound(
+            {
+                "t": "C2C_MESSAGE_CREATE",
+                "d": {
+                    "id": "msg_ssrf_c2c",
+                    "content": (
+                        '<qqimg src="https://evil.example/steal.png"> '
+                        '<qqfile url="http://169.254.169.254/latest/meta-data/">'
+                    ),
+                    "author": {"user_openid": "attacker_openid"},
+                },
+            }
+        )
+
+        assert calls == []
+        assert seen_headers == []
+        token_spy.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_never_sends_qq_bot_token(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        token_spy = AsyncMock(return_value="live-oauth-token")
+        ch._ensure_access_token = token_spy  # type: ignore[method-assign]
+        seen_headers: list[dict[str, str]] = []
+        self._setup_http(
+            ch,
+            [
+                self._resp(body=b"img1", content_length=4, content_type="image/png"),
+                self._resp(body=b"file", content_length=4, content_type="application/octet-stream"),
+            ],
+            seen_headers=seen_headers,
+        )
+
+        await ch.fetch_remote_media("https://multimedia.nt.qq.com.cn/photo.png")
+        await ch.fetch_remote_media("https://multimedia.nt.qq.com.cn/download?fileid=1")
+
+        assert seen_headers == [{}, {}]
+        token_spy.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "image_url",
+        [
+            "https://evil.example/steal.png",
+            "https://api.sgroup.qq.com.evil.example/steal.png",
+            "http://cdn.qq.com/cleartext.png",
+        ],
+    )
+    async def test_fetch_remote_media_rejects_non_qq_image_urls(self, image_url: str) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        calls = self._setup_http(ch, [])
+
+        with pytest.raises(ValueError):
+            await ch.fetch_remote_media(image_url)
+
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_blocks_image_redirect(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        calls = self._setup_http(
+            ch,
+            [self._resp(status=302, headers={"Location": "https://public-cdn.example/object.png"})],
+        )
+
+        with pytest.raises(ValueError, match="redirect was blocked"):
+            await ch.fetch_remote_media("https://cdn.qq.com/photo.png")
+
+        assert calls == ["https://cdn.qq.com/photo.png"]
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_follows_file_redirect_without_token(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        seen_headers: list[dict[str, str]] = []
+        calls = self._setup_http(
+            ch,
+            [
+                self._resp(status=302, headers={"Location": "https://public-cdn.example/object.png"}),
+                self._resp(body=b"png-bytes", content_length=9, content_type="image/png"),
+            ],
+            seen_headers=seen_headers,
+        )
+
+        data, mime = await ch.fetch_remote_media("https://multimedia.nt.qq.com.cn/download?fileid=1")
+
+        assert data == b"png-bytes"
+        assert mime == "image/png"
+        assert calls == [
+            "https://multimedia.nt.qq.com.cn/download?fileid=1",
+            "https://public-cdn.example/object.png",
+        ]
+        assert seen_headers == [{}, {}]
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_untrusted_401_does_not_refresh_token(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        token_spy = AsyncMock(return_value="fresh-tok")
+        ch._ensure_access_token = token_spy  # type: ignore[method-assign]
+        self._setup_http(ch, [self._resp(status=401, body=b"unauthorized")])
+
+        with pytest.raises(RuntimeError, match="HTTP 401"):
+            await ch.fetch_remote_media("https://evil.example/file.bin")
+
+        token_spy.assert_not_awaited()
+        assert ch._access_token == "tok"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "unsafe_url",
+        [
+            "http://127.0.0.1:8080/secret",
+            "http://127.1/secret",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[::1]/secret",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://localhost/secret",
+            "http://service.internal/secret",
+            "https://user:pass@cdn.qq.com/pic.png",
+            "file:///etc/passwd",
+        ],
+    )
+    async def test_fetch_remote_media_rejects_ssrf_targets(self, unsafe_url: str) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        calls = self._setup_http(ch, [])
+
+        with pytest.raises(ValueError):
+            await ch.fetch_remote_media(unsafe_url)
+
+        assert calls == []
+
+    @pytest.mark.asyncio
+    async def test_fetch_remote_media_rejects_redirect_to_private_ip(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        calls = self._setup_http(
+            ch,
+            [self._resp(status=302, headers={"Location": "http://169.254.169.254/latest/meta-data/"})],
+        )
+
+        with pytest.raises(ValueError, match="non-public"):
+            await ch.fetch_remote_media("https://multimedia.nt.qq.com.cn/download?fileid=1")
+
+        assert calls == ["https://multimedia.nt.qq.com.cn/download?fileid=1"]
+
+    @pytest.mark.asyncio
+    async def test_parse_inbound_skips_unsafe_attachment_urls(self) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        msg = ch.parse_inbound(
+            {
+                "t": "C2C_MESSAGE_CREATE",
+                "d": {
+                    "id": "msg_unsafe_att",
+                    "content": "check",
+                    "author": {"user_openid": "u1"},
+                    "attachments": [
+                        {"url": "http://127.0.0.1:9000/internal.png", "content_type": "image/png"},
+                        {"url": "file:///etc/passwd", "content_type": "text/plain"},
+                        {"url": "https://evil.example/photo.png", "content_type": "image/png"},
+                        {"url": "https://cdn.qq.com/safe.png", "content_type": "image/png"},
+                    ],
+                },
+            }
+        )
+        images = [p for p in msg.content if isinstance(p, ImageContent)]
+        files = [p for p in msg.content if isinstance(p, FileContent)]
+        assert [img.url for img in images] == ["https://cdn.qq.com/safe.png"]
+        assert files == []
+
+    @pytest.mark.asyncio
+    async def test_ensure_safe_media_url_blocks_private_dns_resolution(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import asyncio
+        import socket
+
+        from octop_gateway.channels.qq.channel import _ensure_safe_media_url
+
+        loop = asyncio.get_running_loop()
+
+        async def _fake_getaddrinfo(*args: object, **kwargs: object):
+            del args, kwargs
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.8", 443))]
+
+        monkeypatch.setattr(loop, "getaddrinfo", _fake_getaddrinfo)
+
+        with pytest.raises(ValueError, match="non-public IP"):
+            await _ensure_safe_media_url("https://rebind.example/img.png", resolve_dns=True)
+
+
+@pytest.mark.asyncio
+async def test_qq_button_click_becomes_approve() -> None:
+    from octop_gateway.channels.qq.channel import INTENT_INTERACTION
+
+    assert _DEFAULT_INTENTS & INTENT_INTERACTION
+    channel = QQChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+
+    acked: list[int] = []
+
+    async def _ack(interaction_id: str, *, code: int = 0) -> None:
+        del interaction_id
+        acked.append(code)
+
+    channel._ack_interaction = _ack  # type: ignore[method-assign]
+    click = {
+        "id": "inter-1",
+        "scene": "c2c",
+        "user_openid": "openid-user",
+        "data": {"resolved": {"button_data": '{"request_id": "pend1", "choice_id": "approve"}'}},
+    }
+    await channel._on_interaction(click)
+    assert queued[0]["t"] == "C2C_MESSAGE_CREATE"
+    assert queued[0]["d"]["content"] == "/approve pend1"
+    assert queued[0]["d"]["id"] == ""
+    assert queued[0]["d"]["user_openid"] == "openid-user"
+    assert acked == [0]
+    click["id"] = "inter-2"
+    await channel._on_interaction(click)
+    assert len(queued) == 1
+    assert acked == [0, 3]
+
+
+@pytest.mark.asyncio
+async def test_qq_approval_card_keeps_active_stream_route() -> None:
+    channel = QQChannel(processor=_noop_processor, config=_make_config())
+    subject = _qq_subject("openid-user", msg_type="c2c", user_openid="openid-user", msg_id="user-msg-1")
+    channel._active_c2c_subjects["openid-user"] = subject
+    channel._try_send_message = AsyncMock(return_value=(True, 200, ""))  # type: ignore[method-assign]
+
+    sent = await channel.send_approval_card(
+        ChannelSubject(subject_id="openid-user"),
+        {
+            "keyboard": {
+                "content": {
+                    "rows": [
+                        {"buttons": [{"action": {"data": json.dumps({"request_id": "pend1", "choice_id": "approve"})}}]}
+                    ]
+                }
+            }
+        },
+    )
+
+    assert sent is True
+    payload = channel._try_send_message.await_args.args[1]  # type: ignore[attr-defined]
+    button_data = json.loads(payload["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["data"])
+    assert button_data["octop_msg_id"] == "user-msg-1"
+
+
+@pytest.mark.asyncio
+async def test_qq_group_button_click_preserves_route() -> None:
+    channel = QQChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+
+    async def _ack(interaction_id: str, *, code: int = 0) -> None:
+        del interaction_id, code
+
+    channel._ack_interaction = _ack  # type: ignore[method-assign]
+    click = {
+        "id": "group-inter-1",
+        "data": {
+            "resolved": {
+                "button_data": json.dumps(
+                    {
+                        "request_id": "group-pend1",
+                        "choice_id": "approve",
+                        "octop_chat_type": "group",
+                        "octop_group_openid": "group-openid",
+                        "octop_user_openid": "member-openid",
+                        "octop_msg_id": "user-msg-1",
+                    }
+                )
+            }
+        },
+    }
+    await channel._on_interaction(click)
+
+    assert queued[0]["t"] == "GROUP_AT_MESSAGE_CREATE"
+    body = queued[0]["d"]
+    assert body["id"] == "user-msg-1"
+    assert body["group_openid"] == "group-openid"
+    assert body["author"]["member_openid"] == "member-openid"
+
+
+@pytest.mark.asyncio
+async def test_qq_send_text_splits_oversized_markdown_preserving_code_fences() -> None:
+    cfg = QQConfig(app_id="app1", secret="sec1", max_message_length=240)
+    channel = QQChannel(processor=_noop_processor, config=cfg)
+    sent_payloads: list[dict[str, object]] = []
+
+    async def _fake_try_send(
+        _to_handle: str,
+        payload: dict[str, object],
+        _msg_type: str,
+        _meta: dict[str, object],
+    ) -> tuple[bool, int, str]:
+        sent_payloads.append(dict(payload))
+        return True, 200, "{}"
+
+    channel._try_send_message = _fake_try_send  # type: ignore[method-assign]
+    subject = _qq_subject("group-1", msg_type="group", group_openid="group-1", msg_id="msg-split-1")
+    long_md = "结果如下：\n```python\n" + "\n".join(f"val_{i} = {i}" for i in range(30)) + "\n```"
+    await channel._send_text(subject, long_md)
+
+    assert len(sent_payloads) >= 2
+    seqs = [p["msg_seq"] for p in sent_payloads]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)
+    for item in sent_payloads:
+        md = str((item.get("markdown") or {}).get("content") or "")  # type: ignore[union-attr]
+        assert len(md) <= 240
+        assert md.count("```") % 2 == 0
+
+
+@pytest.mark.asyncio
+async def test_qq_group_reply_timeout_emits_placeholder_when_slow() -> None:
+    async def _slow_group_processor(_msg: InboundMessage):
+        await asyncio.sleep(0.1)
+        yield MessageEvent.delta("群聊最终回复")
+        yield MessageEvent.completed()
+
+    cfg = QQConfig(app_id="app1", secret="sec1", group_reply_timeout=0.05)
+    channel = QQChannel(processor=_slow_group_processor, config=cfg)
+    sent_texts: list[str] = []
+
+    async def _fake_send_text(_subject: ChannelSubject, text: str) -> None:
+        sent_texts.append(text)
+
+    channel._send_text = _fake_send_text  # type: ignore[method-assign]
+    await channel.handle_inbound(
+        {
+            "t": "GROUP_AT_MESSAGE_CREATE",
+            "d": {
+                "id": "grp-slow-1",
+                "content": "请分析日志",
+                "group_openid": "group-slow",
+                "author": {"member_openid": "member-1"},
+            },
+        }
+    )
+
+    assert len(sent_texts) == 2
+    assert sent_texts[-1] == "群聊最终回复"

@@ -10,16 +10,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import ipaddress
 import json
 import logging
 import re
+import socket
 import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Self
+from urllib.parse import quote, urljoin, urlparse
 
-from octop_gateway.channel import BaseChannel, ChannelConfig, MessageProcessor
+import aiohttp
+from aiohttp import http_exceptions as aiohttp_http_exceptions
+
+from octop_gateway.channel import _ERROR_PAGE_MIME_TYPES, BaseChannel, ChannelConfig, MessageProcessor, _inbound_receipt
 from octop_gateway.channels.qq.login_qr import QQBotQRCredentials
 from octop_gateway.channels.qq.stream import (
     STREAM_DONE,
@@ -28,7 +34,8 @@ from octop_gateway.channels.qq.stream import (
     reconcile_stream_text,
 )
 from octop_gateway.channels.qq.stream_blocks import stable_markdown_prefix
-from octop_gateway.constraints import ChannelConstraints, tool_hint_message
+from octop_gateway.constraints import ChannelConstraints, RateLimiter, ReplyTimeoutGuard, tool_hint_message
+from octop_gateway.format_tables import convert_tables_to_plain
 from octop_gateway.group_context import GroupContextConfig
 from octop_gateway.models import (
     AudioContent,
@@ -39,11 +46,12 @@ from octop_gateway.models import (
     GroupContextMessage,
     ImageContent,
     InboundMessage,
+    MessageEvent,
     MessageEventType,
     TextContent,
     VideoContent,
 )
-from octop_gateway.utils import extract_media, extract_text
+from octop_gateway.utils import close_event_stream, extract_media, extract_text, split_markdown_chunks
 
 logger = logging.getLogger(__name__)
 
@@ -86,22 +94,12 @@ INTENT_FORUM_EVENT = 1 << 28
 INTENT_AUDIO_ACTION = 1 << 29
 INTENT_AT_MESSAGES = 1 << 30  # Public guild @bot messages
 
-_DEFAULT_INTENTS = INTENT_AT_MESSAGES | INTENT_GUILD_MEMBERS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C
-
-# ---------------------------------------------------------------------------
-# Media tag regex for QQ rich messages
-# ---------------------------------------------------------------------------
-
-_MEDIA_TAG_RE = re.compile(
-    r"<qq(?:img|video|audio|file)\s+[^>]*?(?:src|url)\s*=\s*[\"']([^\"']+)[\"'][^>]*?>",
-    re.IGNORECASE,
+_DEFAULT_INTENTS = (
+    INTENT_AT_MESSAGES | INTENT_GUILD_MEMBERS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C | INTENT_INTERACTION
 )
-_IMG_TAG_RE = re.compile(r"<qqimg\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
-_VIDEO_TAG_RE = re.compile(r"<qqvideo\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
-_AUDIO_TAG_RE = re.compile(r"<qqaudio\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
-_FILE_TAG_RE = re.compile(r"<qqfile\s+[^>]*?src\s*=\s*[\"']([^\"']+)[\"'][^>]*?>", re.IGNORECASE)
-# Strip @bot mentions
-_AT_MENTION_RE = re.compile(r"<@!?[A-Za-z0-9_-]+>\s*", re.IGNORECASE)
+
+# Detect QQ @ markers before removing mentions confirmed to target this bot.
+_AT_MENTION_RE = re.compile(r"<@!?[^>]+>", re.IGNORECASE)
 _THINK_BLOCK_RE = re.compile(
     r"<(?:think|thinking)>(.*?)</(?:think|thinking)>",
     re.IGNORECASE | re.DOTALL,
@@ -145,8 +143,8 @@ def strip_think_tags(text: str) -> str:
     return cleaned
 
 
-# Open the C2C replace bubble immediately. A newline is an invisible hold so
-# QQ can show its native generating dots without locking visible text.
+# A previous generating frame may already have locked this prefix. Mobile QQ
+# paints a newline-only frame as an empty bubble, so new turns do not send it.
 _C2C_STREAM_HOLD = "\n"
 
 
@@ -157,9 +155,118 @@ _C2C_STREAM_HOLD = "\n"
 _API_BASE = "https://api.sgroup.qq.com"
 _SANDBOX_API_BASE = "https://sandbox.api.sgroup.qq.com"
 _GATEWAY_PATH = "/gateway/bot"
+# Same suffix rules as dsh-im image downloads. Media fetches never send the bot token.
+_QQ_IMAGE_HOST_SUFFIXES = (
+    ".myqcloud.com",
+    ".qpic.cn",
+    ".qq.com",
+    ".qq.com.cn",
+    ".tencentcos.com",
+    ".ugcimg.cn",
+)
+_BLOCKED_MEDIA_HOSTS = frozenset(
+    {
+        "localhost",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.tencentyun.com",
+        "host.docker.internal",
+        "gateway.docker.internal",
+    }
+)
+_BLOCKED_MEDIA_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan")
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_MAX_MEDIA_REDIRECTS = 5
 
 # Deduplication window size
 _DEDUP_MAX_SIZE = 1000
+_MEDIA_FETCH_MAX_ATTEMPTS = 2
+_MEDIA_FETCH_RETRY_DELAY_S = 0.3
+
+
+def _url_hostname(url: str) -> str:
+    """Return the lowercase hostname without brackets or a trailing dot."""
+    return (urlparse(url).hostname or "").lower().rstrip(".")
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard or shorthand numeric IP literals without DNS lookups."""
+    cleaned = host.partition("%")[0]
+    if not cleaned:
+        return None
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(cleaned))
+    except (OSError, ValueError):
+        return None
+
+
+def _is_non_public_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True when *addr* is loopback, private, link-local, shared, or reserved."""
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return not addr.ipv4_mapped.is_global
+    return not addr.is_global
+
+
+def _validate_media_url(url: str) -> tuple[str, int]:
+    """Validate scheme, userinfo, and host for remote media fetches."""
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported QQ media URL scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("QQ media URL must not contain userinfo credentials")
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("Invalid port in QQ media URL") from exc
+    host = _url_hostname(url)
+    if not host:
+        raise ValueError("QQ media URL is missing a hostname")
+    if host in _BLOCKED_MEDIA_HOSTS or host.endswith(_BLOCKED_MEDIA_HOST_SUFFIXES):
+        raise ValueError(f"Blocked private or local media host: {host!r}")
+    literal_ip = _parse_ip_literal(host)
+    if literal_ip is not None and _is_non_public_ip(literal_ip):
+        raise ValueError(f"Blocked non-public media IP address: {host!r}")
+    return host, port
+
+
+async def _ensure_safe_media_url(url: str, *, resolve_dns: bool) -> None:
+    """Reject unsafe schemes, local hostnames, and non-public IP targets."""
+    host, port = _validate_media_url(url)
+    if not resolve_dns or _parse_ip_literal(host) is not None:
+        return
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise aiohttp.ClientConnectionError(f"Cannot resolve media host {host!r}") from exc
+    if not infos:
+        raise aiohttp.ClientConnectionError(f"Cannot resolve media host {host!r}")
+    for info in infos:
+        ip_raw = info[4][0]
+        if isinstance(ip_raw, str):
+            resolved_ip = _parse_ip_literal(ip_raw)
+            if resolved_ip is not None and _is_non_public_ip(resolved_ip):
+                raise ValueError(f"Media host {host!r} resolved to non-public IP {ip_raw!r}")
+
+
+def _is_qq_image_host(host: str) -> bool:
+    """Return whether *host* matches a dsh-im QQ image CDN suffix."""
+    return any(host == suffix[1:] or host.endswith(suffix) for suffix in _QQ_IMAGE_HOST_SUFFIXES)
+
+
+def _require_qq_image_url(url: str) -> None:
+    """Reject image downloads that are not HTTPS on a QQ-hosted CDN."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise ValueError("QQ image download URL must use HTTPS")
+    host = _url_hostname(url)
+    if not _is_qq_image_host(host):
+        raise ValueError(f"QQ image download URL is not hosted by QQ: {host!r}")
+
 
 # ---------------------------------------------------------------------------
 # Module-level msg_seq counter (per msg_id)
@@ -186,6 +293,29 @@ def _get_next_msg_seq(msg_id: str) -> int:
         return n
 
 
+_MARKDOWN_REJECT_CODES = {304036, 40034127}
+
+
+def _markdown_rejected(status: int, body: str) -> bool:
+    """QQ uses these codes when Markdown itself is unsupported."""
+    if status != 400:
+        return False
+    try:
+        code = json.loads(body).get("code")
+    except (TypeError, ValueError):
+        return False
+    return code in _MARKDOWN_REJECT_CODES
+
+
+def _without_passive_reply(payload: dict[str, Any]) -> dict[str, Any]:
+    """Drop a rejected passive reply so QQ accepts a proactive message."""
+    retry = dict(payload)
+    retry.pop("msg_id", None)
+    retry.pop("msg_seq", None)
+    retry.pop("message_reference", None)
+    return retry
+
+
 @dataclass
 class QQConfig(ChannelConfig):
     """Configuration for QQ Bot channel.
@@ -206,10 +336,13 @@ class QQConfig(ChannelConfig):
     sandbox: bool = False
     intents: int | None = None
     c2c_streaming: bool = True
+    plugin_group_settings: dict[str, bool] = field(default_factory=dict)
     show_tool_hints: bool = False
     stream_throttle_ms: int = 150
     stream_hold_keepalive_s: float = 3.0
     stream_done_retries: int = 3
+    max_message_length: int = 2000
+    group_reply_timeout: float = 12.0
     group_context: GroupContextConfig = field(
         default_factory=lambda: GroupContextConfig(
             enabled=True,
@@ -217,6 +350,7 @@ class QQConfig(ChannelConfig):
             activation="mention",
             history="recent",
             history_limit=10,
+            owner_commands_only=True,
         )
     )
 
@@ -240,6 +374,8 @@ class QQConfig(ChannelConfig):
         raw_group_context = data.get("group_context")
         if isinstance(raw_group_context, dict) and "enabled" not in raw_group_context:
             config.group_context.enabled = True
+        if isinstance(raw_group_context, dict) and "owner_commands_only" not in raw_group_context:
+            config.group_context.owner_commands_only = True
         return config
 
     @classmethod
@@ -274,6 +410,11 @@ class QQChannel(BaseChannel):
 
     channel_type = "qq"
 
+    @property
+    def plugin_group_settings(self) -> dict[str, bool]:
+        """A copy of boolean QQ group-policy options for loaded plugins."""
+        return self._config.plugin_group_settings.copy()
+
     def __init__(
         self,
         processor: MessageProcessor,
@@ -295,6 +436,7 @@ class QQChannel(BaseChannel):
         self._config = config
         self._intents = config.intents if config.intents is not None else _DEFAULT_INTENTS
         self._api_base = _SANDBOX_API_BASE if config.sandbox else _API_BASE
+        self._group_info_limiter = RateLimiter(max_calls=30, window_seconds=60)
 
         # WebSocket state
         self._ws: Any = None  # websockets connection
@@ -303,6 +445,7 @@ class QQChannel(BaseChannel):
         self._heartbeat_interval: float = 41.25  # seconds, updated from HELLO
         self._last_sequence: int | None = None
         self._session_id_ws: str | None = None
+        self._bot_user_id: str | None = None
         self._gateway_url: str | None = None
 
         # Lifecycle control
@@ -326,7 +469,11 @@ class QQChannel(BaseChannel):
         # Markdown support tracking: per-user/group.
         # If markdown send fails (400), we cache that and skip for subsequent sends.
         self._markdown_unsupported: set[str] = set()
+        self._sent_references: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._active_c2c_stream: StreamSession | None = None
+        self._active_c2c_subjects: dict[str, ChannelSubject] = {}
+        self._has_custom_constraints = constraints is not None
+        self._tool_hint_at: dict[str, float] = {}
 
     def _default_constraints(self) -> ChannelConstraints:
         return ChannelConstraints(
@@ -448,6 +595,191 @@ class QQChannel(BaseChannel):
         out.setdefault("msg_type", routed_type)
         return out
 
+    def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
+        from octop_gateway.approval import ApprovalPrompt, qq_keyboard
+
+        if not isinstance(prompt, ApprovalPrompt) or not prompt.choices:
+            return None
+        msg_type, _meta = self._resolve_send_routing(subject)
+        if msg_type in ("channel", "direct"):
+            return None
+        text = "\n".join(part for part in (prompt.title.strip(), prompt.body.strip()) if part)
+        return {
+            "content": "",
+            "msg_type": 2,
+            "markdown": {"content": text},
+            "keyboard": qq_keyboard(prompt),
+        }
+
+    async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
+        if not isinstance(card, dict):
+            return False
+        route_subject = self._active_c2c_subjects.get(subject.subject_id, subject)
+        msg_type, meta = self._resolve_send_routing(route_subject)
+        if msg_type in ("channel", "direct"):
+            return False
+        payload = dict(card)
+        self._stamp_approval_route(payload, msg_type, meta, route_subject)
+        msg_id = meta.get("msg_id")
+        if msg_id:
+            payload["msg_id"] = msg_id
+            payload["msg_seq"] = _get_next_msg_seq(str(msg_id))
+        ok, _status, _body = await self._try_send_message(subject.subject_id, payload, msg_type, meta)
+        if not ok:
+            logger.warning("QQ keyboard approval failed; falling back to text")
+        return ok
+
+    @staticmethod
+    def _stamp_approval_route(
+        payload: dict[str, Any],
+        msg_type: str,
+        meta: dict[str, Any],
+        subject: ChannelSubject,
+    ) -> None:
+        """Keep the original reply route in the callback payload."""
+        keyboard = payload.get("keyboard")
+        content = keyboard.get("content") if isinstance(keyboard, dict) else None
+        rows = content.get("rows") if isinstance(content, dict) else None
+        if not isinstance(rows, list):
+            return
+        group_openid = str(meta.get("group_openid") or (subject.subject_id if msg_type == "group" else ""))
+        user_openid = str(meta.get("user_openid") or (subject.subject_id if msg_type == "c2c" else ""))
+        for row in rows:
+            buttons = row.get("buttons") if isinstance(row, dict) else None
+            if not isinstance(buttons, list):
+                continue
+            for button in buttons:
+                action = button.get("action") if isinstance(button, dict) else None
+                if not isinstance(action, dict):
+                    continue
+                raw_data = action.get("data")
+                try:
+                    button_data = json.loads(str(raw_data))
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(button_data, dict):
+                    continue
+                button_data["octop_chat_type"] = msg_type
+                if group_openid:
+                    button_data["octop_group_openid"] = group_openid
+                if user_openid:
+                    button_data["octop_user_openid"] = user_openid
+                reply_msg_id = str(meta.get("msg_id") or "")
+                if reply_msg_id:
+                    button_data["octop_msg_id"] = reply_msg_id
+                action["data"] = json.dumps(button_data, ensure_ascii=False)
+
+    async def _on_interaction(self, data: dict[str, Any]) -> None:
+        """Ack a button click and resume the turn as a normal message."""
+        from octop_gateway.approval import ApprovalDecision, choice_reply_text
+
+        interaction_id = str(data.get("id") or "").strip()
+        if interaction_id and self._is_duplicate(interaction_id):
+            return
+        raw_nested = data.get("data")
+        nested = raw_nested if isinstance(raw_nested, dict) else {}
+        raw_resolved = nested.get("resolved")
+        resolved = raw_resolved if isinstance(raw_resolved, dict) else {}
+        button_data = str(resolved.get("button_data") or "")
+        text = button_data
+        first = True
+        try:
+            parsed = json.loads(button_data) if button_data else None
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("choice_id"):
+            request_id = str(parsed.get("request_id") or "")
+            choice_id = str(parsed.get("choice_id") or "")
+            decision = self.accept_approval_click(request_id, choice_id, str(parsed.get("settled") or ""))
+            if isinstance(decision, ApprovalDecision):
+                text = decision.reply_text
+                first = decision.first
+            else:
+                text = choice_reply_text(request_id, choice_id)
+        if interaction_id:
+            await self._ack_interaction(interaction_id, code=0 if first else 3)
+        if not first or not text.strip():
+            return
+        scene = str(data.get("scene") or "")
+        chat_type = data.get("chat_type")
+        route_type = str(parsed.get("octop_chat_type") or "") if isinstance(parsed, dict) else ""
+        group_openid = str(
+            data.get("group_openid")
+            or data.get("group_id")
+            or (parsed.get("octop_group_openid") if isinstance(parsed, dict) else "")
+            or ""
+        )
+        user_openid = str(
+            data.get("user_openid")
+            or data.get("openid")
+            or (parsed.get("octop_user_openid") if isinstance(parsed, dict) else "")
+            or ""
+        )
+        is_group = (
+            scene == "group"
+            or chat_type == 1
+            or str(chat_type).lower() == "group"
+            or route_type == "group"
+            or bool(group_openid)
+        )
+        # The interaction id is not a QQ message id. Reuse the user message
+        # that opened the approval, or send the continuation proactively.
+        reply_msg_id = str(parsed.get("octop_msg_id") or "") if isinstance(parsed, dict) else ""
+        if is_group:
+            event_type = "GROUP_AT_MESSAGE_CREATE"
+            sender = str(data.get("group_member_openid") or user_openid)
+            body = {
+                "id": reply_msg_id,
+                "content": text,
+                "group_openid": group_openid,
+                "author": {"member_openid": sender},
+            }
+        else:
+            event_type = "C2C_MESSAGE_CREATE"
+            sender = user_openid
+            body = {
+                "id": reply_msg_id,
+                "content": text,
+                "user_openid": sender,
+                "author": {"user_openid": sender, "id": sender},
+            }
+        self.note_inbound()
+        self.enqueue({"t": event_type, "d": body})
+
+    async def _ack_interaction(self, interaction_id: str, *, code: int = 0) -> None:
+        """Tell QQ the button click was received, or the client keeps loading.
+
+        ``code`` 3 means the card was already used, so QQ shows a duplicate notice.
+        """
+        url = f"{self._api_base}/interactions/{interaction_id}"
+        try:
+            http = await self._ensure_http()
+            headers = await self._fresh_auth_headers()
+            headers["Content-Type"] = "application/json"
+            async with http.put(url, headers=headers, json={"code": code}) as resp:
+                if resp.status not in (200, 204):
+                    body = await resp.text()
+                    logger.warning("QQ interaction ack failed: %s %s", resp.status, body[:200])
+        except Exception:
+            logger.exception("QQ interaction ack failed: %s", interaction_id)
+
+    async def _on_tool_start(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Throttle static tool-start hints to conserve QQ passive reply slots."""
+        if not self._constraints.show_tool_hints:
+            return
+        throttle = max(0.0, float(self._constraints.tool_hint_throttle))
+        now = time.monotonic()
+        last = self._tool_hint_at.get(subject.subject_id)
+        if last is not None and throttle > 0 and (now - last) < throttle:
+            return
+        self._tool_hint_at[subject.subject_id] = now
+        text = tool_hint_message(event.metadata, self._constraints, phase="start")
+        await self._rate_limited_send(subject, text)
+
+    async def _on_tool_end(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Suppress separate TOOL_END messages so QQ's 5-reply passive limit is preserved."""
+        del subject, event
+
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send a plain text message to the specified destination.
 
@@ -455,6 +787,14 @@ class QQChannel(BaseChannel):
         better rendering. If markdown is rejected (400), falls back to plain
         text (msg_type=0) and caches the failure to skip markdown next time.
         """
+        text = convert_tables_to_plain(text)
+        cfg = getattr(self, "_config", None)
+        max_len = cfg.max_message_length if cfg is not None else 2000
+        chunks = split_markdown_chunks(text, max_len) or [text]
+        for chunk in chunks:
+            await self._send_single_text(subject, chunk)
+
+    async def _send_single_text(self, subject: ChannelSubject, text: str) -> None:
         msg_type, meta = self._resolve_send_routing(subject)
         msg_id = meta.get("msg_id")
 
@@ -487,11 +827,18 @@ class QQChannel(BaseChannel):
             md_payload["msg_id"] = msg_id
             md_payload["msg_seq"] = _get_next_msg_seq(msg_id)
 
-        ok, _, _ = await self._try_send_message(subject.subject_id, md_payload, msg_type, meta)
+        ok, status, body = await self._try_send_message(subject.subject_id, md_payload, msg_type, meta)
         if ok:
             return
 
-        # Markdown failed — mark unsupported and retry as plain text
+        # Retry only explicit Markdown capability rejections, never uncertain delivery.
+        try:
+            error_code = json.loads(body).get("code")
+        except (ValueError, AttributeError):
+            error_code = None
+        if status != 400 or error_code not in (304036, 40034127):
+            raise RuntimeError(f"QQChannel Markdown send failed: status={status} code={error_code}")
+
         logger.info("QQChannel markdown not supported for %s, falling back to plain text", target_key)
         self._markdown_unsupported.add(target_key)
         payload = {"content": text, "msg_type": 0}
@@ -510,16 +857,21 @@ class QQChannel(BaseChannel):
 
         for part in parts:
             if isinstance(part, TextContent):
-                text_parts.append(part.text)
+                text_parts.append(convert_tables_to_plain(part.text))
             else:
                 media_parts.append(part)
 
         # Send text content
         if text_parts:
-            payload: dict[str, Any] = {"content": "\n".join(text_parts)}
-            if msg_id:
-                payload["msg_id"] = msg_id
-            await self._send_message(subject.subject_id, payload, msg_type, meta)
+            combined = "\n".join(text_parts)
+            cfg = getattr(self, "_config", None)
+            max_len = cfg.max_message_length if cfg is not None else 2000
+            chunks = split_markdown_chunks(combined, max_len) or [combined]
+            for chunk in chunks:
+                payload: dict[str, Any] = {"content": chunk}
+                if msg_id:
+                    payload["msg_id"] = msg_id
+                await self._send_message(subject.subject_id, payload, msg_type, meta)
 
         # Send media items individually
         for media in media_parts:
@@ -622,21 +974,51 @@ class QQChannel(BaseChannel):
         """Stream raw answer tokens when the C2C switch is on.
 
         Off uses origin/main: one static ``msg_type=2`` with the model text
-        unchanged. On: queue an invisible newline hold and start the model
-        without waiting for that HTTP; offer only complete Markdown blocks
-        so splices do not start mid-table / mid-fence; ``finish`` still
-        flushes the tail.
+        unchanged. On: show C2C「正在输入」until a complete Markdown block is
+        ready, then open the replace bubble with that text. A newline-only
+        frame is a blank bubble on mobile QQ, so it is not sent. ``finish``
+        still flushes the tail.
         """
         if not self._should_stream_c2c(subject):
-            return await super()._process_inbound(message, subject)
+            msg_type, _meta = self._resolve_send_routing(subject)
+            group_guard: ReplyTimeoutGuard | None = None
+            if (
+                msg_type == "group"
+                and not self._has_custom_constraints
+                and self._config.group_reply_timeout > 0
+                and self._constraints.reply_timeout == 0
+            ):
+
+                async def _on_group_timeout() -> None:
+                    receipt = _inbound_receipt.get()
+                    if receipt is not None and receipt.delivered:
+                        return
+                    if not self._has_outbound_text_filter():
+                        await self._rate_limited_send(subject, self._constraints.placeholder_text)
+
+                group_guard = ReplyTimeoutGuard(
+                    timeout=self._config.group_reply_timeout,
+                    on_timeout=_on_group_timeout,
+                )
+                group_guard.start()
+            try:
+                return await super()._process_inbound(message, subject)
+            finally:
+                if group_guard is not None:
+                    group_guard.cancel()
+                self._tool_hint_at.pop(subject.subject_id, None)
 
         await self._acquire_rate_slot()
         _, meta = self._resolve_send_routing(subject)
         user_id = str(meta.get("user_openid") or subject.subject_id)
         inbound_msg_id = str(meta.get("msg_id") or "")
+        self._active_c2c_subjects[user_id] = subject
 
         async def _send_frame(frame: StreamFrame) -> str | None:
-            return await self._send_stream_frame(frame)
+            self._mark_receipt_attempted()
+            stream_id = await self._send_stream_frame(frame)
+            self._mark_receipt_delivered()
+            return stream_id
 
         session = StreamSession(
             user_id=user_id,
@@ -646,18 +1028,18 @@ class QQChannel(BaseChannel):
             send_frame=_send_frame,
         )
         self._active_c2c_stream = session
-        text_parts: list[str] = []
+        raw_text_parts: list[str] = []
+        filtered_text_parts: list[str] = []
+        answer_prefix = ""
         thinking_parts: list[str] = []
         media_buffer: list[ContentPart] = []
         processing_succeeded = False
-        show_thinking = self._constraints.show_thinking
+        filter_failed = False
+        show_thinking = self.should_show_thinking()
         show_tool_hints = self._constraints.show_tool_hints
 
-        def _full_text() -> str:
-            return "".join(text_parts)
-
         def _answer_text() -> str:
-            return strip_think_tags(_full_text())
+            return strip_think_tags("".join(filtered_text_parts))
 
         def _format_thinking(content: str) -> str:
             template = self._constraints.thinking_template
@@ -671,6 +1053,18 @@ class QQChannel(BaseChannel):
                 return ""
             return _format_thinking(raw)
 
+        def _append_visible_chunk(chunk: str) -> None:
+            nonlocal filter_failed
+            if not chunk or filter_failed:
+                return
+            raw_text_parts.append(chunk)
+            filtered = self._filter_outbound_text(chunk, clean=False)
+            if filtered is None:
+                filter_failed = True
+                return
+            if filtered:
+                filtered_text_parts.append(filtered)
+
         def _ingest_body_text(raw: str) -> None:
             if not raw:
                 return
@@ -679,44 +1073,54 @@ class QQChannel(BaseChannel):
                 thinking_parts.append(extracted)
             visible = strip_think_tags(raw)
             if visible:
-                text_parts.append(visible)
+                _append_visible_chunk(visible)
 
         def _locked_stream_text(text: str) -> str:
+            text = answer_prefix + text
             accepted = session._prefix_base()
             if accepted.startswith(_C2C_STREAM_HOLD) and not text.startswith(_C2C_STREAM_HOLD):
                 text = _C2C_STREAM_HOLD + text
             return reconcile_stream_text(accepted, text)
 
         def _offer_answer(*, final: bool = False) -> None:
-            text = _answer_text()
-            if session.failed or session.closing:
+            if filter_failed or session.failed or session.closing:
                 return
+            text = _answer_text()
             payload = text if final else stable_markdown_prefix(text)
             if not payload:
                 return
             session.offer(_locked_stream_text(payload))
 
-        async def _hold_keepalive() -> None:
+        async def _typing_until_visible() -> None:
+            """Refresh「正在输入」until the first readable stream frame."""
             interval = float(self._config.stream_hold_keepalive_s)
             if interval <= 0:
                 return
             while not session.closing and not session.failed:
+                if session.last_accepted.strip() or (session.pending or "").strip():
+                    return
+                await self._send_typing_indicator(subject)
                 await asyncio.sleep(interval)
-                if session.closing or session.failed:
-                    return
-                if session.last_accepted.strip():
-                    return
-                session.offer(session.last_accepted or _C2C_STREAM_HOLD)
 
-        session.offer(_C2C_STREAM_HOLD)
-        hold_keepalive = asyncio.create_task(_hold_keepalive(), name="qq-c2c-stream-hold")
+        typing_until_visible = asyncio.create_task(
+            _typing_until_visible(),
+            name="qq-c2c-stream-typing",
+        )
 
-        async def _deliver_static(text: str) -> None:
-            cleaned = (text or "").strip()
-            if not cleaned:
-                return
+        async def _deliver_static(text: str, *, apply_filter: bool = True) -> None:
+            if apply_filter:
+                filtered = self._filter_outbound_text(text, clean=True)
+                if not filtered or not filtered.strip():
+                    return
+                cleaned = filtered.strip()
+            else:
+                cleaned = (text or "").strip()
+                if not cleaned:
+                    return
             try:
+                self._mark_receipt_attempted()
                 await self._send_text(subject, cleaned)
+                self._mark_receipt_delivered()
             except Exception:  # pylint: disable=broad-except
                 # Preserve the stream fallback when a static platform send fails.
                 logger.warning(
@@ -726,7 +1130,7 @@ class QQChannel(BaseChannel):
                 )
 
         async def _flush_thinking() -> None:
-            if not show_thinking:
+            if not show_thinking or filter_failed:
                 thinking_parts.clear()
                 return
             text = _thinking_text()
@@ -734,8 +1138,10 @@ class QQChannel(BaseChannel):
             if text:
                 await _deliver_static(text)
 
+        events = None
         try:
-            async for event in self._processor(message):
+            events = self._processor(message)
+            async for event in events:
                 if event.type == MessageEventType.DELTA:
                     await _flush_thinking()
                     for part in event.content:
@@ -751,15 +1157,17 @@ class QQChannel(BaseChannel):
                         await _flush_thinking()
                     extra = strip_think_tags(extra)
                     if extra:
-                        current = _full_text()
-                        if not current:
-                            text_parts.append(extra)
-                        elif extra.startswith(current) or current.startswith(extra):
-                            if len(extra) > len(current):
-                                text_parts.clear()
-                                text_parts.append(extra)
+                        raw_current = "".join(raw_text_parts)
+                        if not raw_current:
+                            _append_visible_chunk(extra)
+                        elif extra.startswith(raw_current):
+                            suffix = extra[len(raw_current) :]
+                            if suffix:
+                                _append_visible_chunk(suffix)
+                        elif raw_current.startswith(extra):
+                            pass
                         else:
-                            text_parts.append(extra)
+                            _append_visible_chunk(extra)
                     _offer_answer()
                     media_buffer.extend(extract_media(event.content))
                 elif event.type == MessageEventType.THINKING_DELTA:
@@ -776,14 +1184,18 @@ class QQChannel(BaseChannel):
                         await _flush_thinking()
                 elif event.type == MessageEventType.TOOL_START:
                     await _flush_thinking()
-                    text_parts.clear()
+                    raw_text_parts.clear()
+                    filtered_text_parts.clear()
                     session.discard_unsent()
-                    if show_tool_hints:
+                    # QQ cannot remove accepted or in-flight narration. Freeze
+                    # that prefix once so each new answer snapshot extends it.
+                    answer_prefix = session._prefix_base()
+                    if show_tool_hints and not filter_failed:
                         hint = tool_hint_message(event.metadata, self._constraints, phase="start")
                         if hint:
                             await _deliver_static(hint)
                 elif event.type == MessageEventType.TOOL_END:
-                    if show_tool_hints:
+                    if show_tool_hints and not filter_failed:
                         hint = tool_hint_message(event.metadata, self._constraints, phase="end")
                         if hint:
                             await _deliver_static(hint)
@@ -796,15 +1208,34 @@ class QQChannel(BaseChannel):
                     break
                 elif event.type in (MessageEventType.TYPING, MessageEventType.FLUSH):
                     continue
+            if processing_succeeded and not filter_failed:
+                tail = self._finish_outbound_text_filter(clean=False)
+                if tail is None:
+                    filter_failed = True
+                elif tail:
+                    filtered_text_parts.append(tail)
+            elif processing_succeeded and filter_failed:
+                self._suppress_outbound_text_filter_finish()
+
+            if filter_failed:
+                await session.finish(session.last_accepted, discard_pending=True)
+                return False
+
             answer = _answer_text()
-            _offer_answer(final=True)
-            locked = _locked_stream_text(answer) if answer else session.last_accepted
-            await session.finish(locked)
+            if not answer.strip() and session.sent_frames <= 0 and not (session.pending or "").strip():
+                session.closing = True
+                session.pending = None
+            else:
+                _offer_answer(final=True)
+                locked = _locked_stream_text(answer) if answer else session.last_accepted
+                await session.finish(locked)
             await _flush_thinking()
             # Hold-only frames are not visible. Fall back when nothing
-            # readable was accepted, even if sent_frames > 0.
-            if session.sent_frames <= 0 or not session.last_accepted.strip():
-                await _deliver_static(answer)
+            # readable was accepted, even if sent_frames > 0. An unlinked
+            # visible frame cannot be replaced, so the finished answer is
+            # delivered once as a normal message instead of more stream frames.
+            if answer.strip() and (session.unlinked or session.sent_frames <= 0 or not session.last_accepted.strip()):
+                await _deliver_static(answer, apply_filter=False)
             for media in media_buffer:
                 await self.reply_media(subject, media)
             return processing_succeeded
@@ -817,20 +1248,41 @@ class QQChannel(BaseChannel):
             )
             with contextlib.suppress(Exception):
                 await session.finish(session.last_accepted, discard_pending=True)
-            await self._send_text(
-                subject,
-                "An error occurred while processing your message.",
-            )
+            await _deliver_static("An error occurred while processing your message.")
             return False
         finally:
-            hold_keepalive.cancel()
+            typing_until_visible.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
-                await hold_keepalive
+                await typing_until_visible
+            if self._active_c2c_subjects.get(user_id) is subject:
+                self._active_c2c_subjects.pop(user_id, None)
             if self._active_c2c_stream is session:
                 self._active_c2c_stream = None
             if not session.closing:
                 with contextlib.suppress(Exception):
                     await session.finish(session.last_accepted, discard_pending=True)
+            if events is not None:
+                await close_event_stream(events)
+
+    @staticmethod
+    def _extract_stream_id(payload: dict[str, Any]) -> str | None:
+        """Return the replace-chain id from a QQ stream response.
+
+        QQ has returned this as a top-level string, a nested ``data.id``, and
+        an integer. A missing id means the next frame would be a new message.
+        """
+        sources: list[dict[str, Any]] = [payload]
+        nested = payload.get("data")
+        if isinstance(nested, dict):
+            sources.append(nested)
+        for source in sources:
+            for key in ("stream_msg_id", "id"):
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value
+                if isinstance(value, int) and not isinstance(value, bool):
+                    return str(value)
+        return None
 
     async def _send_stream_frame(self, frame: StreamFrame) -> str | None:
         """POST one replace-mode C2C stream frame. Returns QQ stream msg id."""
@@ -864,8 +1316,7 @@ class QQChannel(BaseChannel):
         err = payload.get("code")
         if err not in (None, 0, "0"):
             raise RuntimeError(f"QQ stream frame failed: status={status} body={raw[:500]}")
-        stream_id = payload.get("id") or payload.get("stream_msg_id")
-        return stream_id if isinstance(stream_id, str) else None
+        return self._extract_stream_id(payload)
 
     @staticmethod
     def _classify_qq_file(media: ContentPart) -> tuple[int, str | None]:
@@ -918,7 +1369,7 @@ class QQChannel(BaseChannel):
                 return file_info
 
         # Priority 3: URL was given but pull-through failed and we have no bytes
-        # yet — download via fetch_remote_media (with auth) and retry as base64.
+        # yet — download via fetch_remote_media and retry as base64.
         if url and not data:
             try:
                 fetched, _ = await self.fetch_remote_media(url)
@@ -934,15 +1385,61 @@ class QQChannel(BaseChannel):
         return None
 
     async def fetch_remote_media(self, url: str) -> tuple[bytes, str]:
-        """Download with QQ OAuth ('QQBot {access_token}') header."""
-        token = await self._ensure_access_token()
+        """Download remote media without the QQ bot token.
+
+        Image URLs follow the dsh-im rule: HTTPS on a QQ CDN suffix, and redirects
+        are rejected. Other media keeps the SSRF checks and may follow redirects,
+        still without an ``Authorization`` header.
+        """
         http = await self._ensure_http()
-        headers = {"Authorization": f"QQBot {token}"}
-        async with http.get(url, headers=headers) as resp:
-            resp.raise_for_status()
-            content_type = resp.content_type or "application/octet-stream"
-            data = await resp.read()
-            return data, content_type
+        resolve_dns = isinstance(http, aiohttp.ClientSession)
+        image_download = self._is_image_url(url)
+        attempt = 0
+        while True:
+            current_url = url.strip()
+            try:
+                for _hop in range(_MAX_MEDIA_REDIRECTS + 1):
+                    await _ensure_safe_media_url(current_url, resolve_dns=resolve_dns)
+                    if image_download:
+                        _require_qq_image_url(current_url)
+                    async with http.get(current_url, headers={}, allow_redirects=False) as resp:
+                        status = getattr(resp, "status", None)
+                        if status in _REDIRECT_STATUSES:
+                            if image_download:
+                                raise ValueError(f"QQ image download redirect was blocked for {current_url[:100]}")
+                            resp_headers = getattr(resp, "headers", None) or {}
+                            location = resp_headers.get("Location") or resp_headers.get("location")
+                            if not isinstance(location, str) or not location.strip():
+                                raise aiohttp.ClientPayloadError(
+                                    f"Redirect response missing Location header for {current_url[:100]}"
+                                )
+                            current_url = urljoin(current_url, location.strip())
+                            continue
+                        resp.raise_for_status()
+                        raw_ct = getattr(resp, "content_type", None)
+                        content_type = raw_ct if isinstance(raw_ct, str) and raw_ct else "application/octet-stream"
+                        norm_mime = content_type.split(";", 1)[0].strip().lower()
+                        if (
+                            self._is_image_url(url) or self._is_image_url(current_url)
+                        ) and norm_mime in _ERROR_PAGE_MIME_TYPES:
+                            raise aiohttp.ClientPayloadError(
+                                f"Unexpected non-image content_type {norm_mime!r} for {current_url[:100]}"
+                            )
+                        data = await self._read_verified_response(resp, url=current_url)
+                        return data, content_type
+                else:
+                    raise ValueError(f"Too many redirects fetching media: {url[:100]}")
+            except (
+                aiohttp.ClientPayloadError,
+                aiohttp.ClientConnectionError,
+                aiohttp_http_exceptions.ContentLengthError,
+                TimeoutError,
+            ):
+                attempt += 1
+                if attempt >= _MEDIA_FETCH_MAX_ATTEMPTS:
+                    raise
+                if _MEDIA_FETCH_RETRY_DELAY_S > 0:
+                    await asyncio.sleep(_MEDIA_FETCH_RETRY_DELAY_S)
 
     async def _upload_media(
         self,
@@ -1043,7 +1540,7 @@ class QQChannel(BaseChannel):
 
         sender_id = self._extract_sender_id(data, event_type)
         session_id = self._resolve_session_from_event(data, event_type)
-        content_parts = self._parse_content(data, event_type=event_type)
+        content_parts = self._parse_content(data)
         msg_type = self._classify_msg_type(event_type)
         is_group = msg_type == "group"
         conversation_id = self._extract_to_handle(data, event_type) if is_group else ""
@@ -1059,9 +1556,46 @@ class QQChannel(BaseChannel):
             "sender_id": sender_id,
             "sender_name": sender_name,
         }
+        if isinstance(sender, dict) and type(sender.get("bot")) is bool:
+            metadata["sender_is_bot"] = sender["bot"]
         if is_group:
             metadata["conversation_id"] = conversation_id
-            metadata["bot_mentioned"] = self._is_bot_mentioned(data, event_type)
+            bot_mentioned = self._is_bot_mentioned(data, event_type)
+            metadata["bot_mentioned"] = bot_mentioned
+            mentions = data.get("mentions")
+            metadata["has_mentions"] = bool(
+                bot_mentioned
+                or (isinstance(mentions, list) and mentions)
+                or _AT_MENTION_RE.search(str(data.get("content") or ""))
+            )
+
+        scene = data.get("message_scene")
+        ext = scene.get("ext") if isinstance(scene, dict) else []
+        if isinstance(ext, list):
+            for entry in ext:
+                if isinstance(entry, str) and entry.startswith("msg_idx="):
+                    metadata["msg_idx"] = entry.removeprefix("msg_idx=")
+                elif isinstance(entry, str) and entry.startswith("ref_msg_idx="):
+                    metadata["ref_msg_idx"] = entry.removeprefix("ref_msg_idx=")
+        quoted = self._find_quoted_element(data)
+        if quoted is not None:
+            quote_text = str(quoted.get("content") or "").strip()
+            if not quote_text:
+                attachments = quoted.get("attachments")
+                if isinstance(attachments, list):
+                    quote_text = " ".join(
+                        str(att.get("asr_refer_text") or "").strip() for att in attachments if isinstance(att, dict)
+                    ).strip()
+            metadata["reply_quote_text"] = quote_text
+            author = quoted.get("author")
+            author = author if isinstance(author, dict) else {}
+            metadata["reply_to_sender_id"] = str(author.get("member_openid") or author.get("id") or "")
+            ref = str(metadata.get("ref_msg_idx") or "")
+            sent_at = self._sent_references.get((conversation_id, ref))
+            metadata["reply_to_bot"] = bool(
+                (self._bot_user_id and self._bot_user_id == metadata["reply_to_sender_id"])
+                or (sent_at is not None and time.monotonic() - sent_at < 600)
+            )
 
         # Carry guild/group/user context for replies
         if "guild_id" in data:
@@ -1198,6 +1732,8 @@ class QQChannel(BaseChannel):
 
             if event_type == "READY":
                 self._session_id_ws = data.get("session_id")
+                user = data.get("user")
+                self._bot_user_id = str(user.get("id") or "") if isinstance(user, dict) else None
                 # Reconnect succeeded all the way through IDENTIFY → reset
                 # the geometric backoff so a healthy session doesn't carry
                 # an inflated delay from prior failures.
@@ -1311,8 +1847,8 @@ class QQChannel(BaseChannel):
             "MESSAGE_CREATE",
         }
 
-        if event_type not in message_events:
-            logger.debug("QQChannel ignoring event: %s", event_type)
+        if event_type == "INTERACTION_CREATE":
+            await self._on_interaction(data)
             return
 
         # Log raw payload for debugging C2C messages
@@ -1370,6 +1906,43 @@ class QQChannel(BaseChannel):
                 raise RuntimeError(f"No gateway URL in response: {data}")
             return url  # type: ignore[no-any-return]
 
+    @staticmethod
+    def _apply_quote(payload: dict[str, Any], msg_type: str, meta: dict[str, Any]) -> None:
+        # Only the current inbound group turn opts into automatic quoting.
+        if (
+            msg_type == "group"
+            and meta.get("msg_id")
+            and meta.get("msg_idx")
+            and (meta.get("bot_mentioned") or meta.get("ref_msg_idx"))
+        ):
+            payload.setdefault("message_reference", {"message_id": meta["msg_idx"]})
+
+    async def _post_with_quote_fallback(self, url: str, payload: dict[str, Any]) -> tuple[int, str]:
+        """Retry once without a quote only when QQ explicitly rejects the request."""
+        status, body = await self._qq_post(url, payload)
+        if status == 400 and "message_reference" in payload:
+            retry_payload = dict(payload)
+            retry_payload.pop("message_reference")
+            logger.info("QQ rejected message reference; retrying without quote: url=%s", url)
+            return await self._qq_post(url, retry_payload)
+        return status, body
+
+    def _remember_reference(self, meta: dict[str, Any], body: str) -> None:
+        group = str(meta.get("group_openid") or "")
+        if not group:
+            return
+        try:
+            response = json.loads(body)
+            ref = response.get("ext_info", {}).get("ref_idx")
+        except (ValueError, AttributeError):
+            return
+        if isinstance(ref, str) and ref:
+            key = (group, ref)
+            self._sent_references[key] = time.monotonic()
+            self._sent_references.move_to_end(key)
+            while len(self._sent_references) > 512:
+                self._sent_references.popitem(last=False)
+
     async def _send_message(
         self,
         to_handle: str,
@@ -1400,10 +1973,14 @@ class QQChannel(BaseChannel):
                 # Proactive message: omit msg_id/msg_seq per QQ docs
                 payload.pop("msg_seq", None)
 
+        self._apply_quote(payload, msg_type, meta)
         url = f"{self._api_base}{endpoint}"
 
         try:
-            status, body = await self._qq_post(url, payload)
+            status, body = await self._post_with_quote_fallback(url, payload)
+            if status not in (200, 201, 202, 204) and payload.get("msg_id") and not _markdown_rejected(status, body):
+                logger.info("QQ passive reply rejected; retrying proactive send")
+                status, body = await self._post_with_quote_fallback(url, _without_passive_reply(payload))
             if status not in (200, 201, 202, 204):
                 logger.error(
                     "QQChannel send failed: status=%d url=%s payload_keys=%s body=%s",
@@ -1413,6 +1990,7 @@ class QQChannel(BaseChannel):
                     body[:500],
                 )
                 raise RuntimeError(f"QQChannel send failed: status={status} body={body[:500]}")
+            self._remember_reference(meta, body)
             logger.debug("QQChannel message sent: endpoint=%s resp=%s", endpoint, body[:200])
         except Exception:  # pylint: disable=broad-except
             # Preserve transport-specific diagnostics before propagating to the caller.
@@ -1435,19 +2013,24 @@ class QQChannel(BaseChannel):
         if not endpoint:
             return False, 0, ""
 
+        self._apply_quote(payload, msg_type, meta)
         url = f"{self._api_base}{endpoint}"
 
         try:
-            status, body = await self._qq_post(url, payload)
+            status, body = await self._post_with_quote_fallback(url, payload)
+            if status not in (200, 201, 202, 204) and payload.get("msg_id") and not _markdown_rejected(status, body):
+                logger.info("QQ passive reply rejected; retrying proactive send")
+                status, body = await self._post_with_quote_fallback(url, _without_passive_reply(payload))
             if status in (200, 201, 202, 204):
+                self._remember_reference(meta, body)
                 logger.debug("QQChannel message sent (try): endpoint=%s resp=%s", endpoint, body[:200])
                 return True, status, body
             logger.warning("QQChannel try_send failed: status=%d body=%s", status, body[:200])
             return False, status, body
         except Exception:  # pylint: disable=broad-except
-            # This best-effort send API converts all transport failures into False.
+            # Propagate uncertain delivery so the host does not retry as another format.
             logger.exception("QQChannel try_send error: url=%s", url)
-            return False, 0, ""
+            raise
 
     def _resolve_send_endpoint(self, to_handle: str, msg_type: str, meta: dict[str, Any]) -> str | None:
         """Determine the REST API endpoint for sending a message."""
@@ -1527,6 +2110,45 @@ class QQChannel(BaseChannel):
             status, body = await _do(headers)
         return status, body
 
+    async def get_group_info(self, group_openid: str) -> dict[str, Any]:
+        """Fetch group metadata for a platform-allowlisted bot.
+
+        QQ limits this API to 30 requests/minute. This channel waits for a
+        slot, including token retries; callers may cancel or set a timeout.
+        Cache metadata at the caller rather than querying on every message.
+        QQ returns the group OpenID and name, not the numeric QQ group ID.
+        """
+        if not group_openid.strip():
+            raise ValueError("group_openid must not be empty")
+        http = await self._ensure_http()
+        url = f"{self._api_base}/v2/groups/{quote(group_openid, safe='')}/info"
+
+        async def _do(headers: dict[str, str]) -> tuple[int, str]:
+            await self._group_info_limiter.acquire()
+            async with http.get(url, headers=headers) as resp:
+                return resp.status, await resp.text()
+
+        headers = await self._fresh_auth_headers()
+        status, body = await _do(headers)
+        if self._is_access_token_error(status, body):
+            self._invalidate_access_token()
+            status, body = await _do(await self._fresh_auth_headers())
+        try:
+            data = json.loads(body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(f"QQ group info lookup returned invalid JSON: HTTP {status}") from exc
+        if status != 200:
+            code = data.get("code") if isinstance(data, dict) else None
+            detail = (
+                f", QQ code={code}" if isinstance(code, int) or (isinstance(code, str) and code.isdecimal()) else ""
+            )
+            if str(code) == "11253":
+                detail += " (platform allowlist permission required)"
+            raise RuntimeError(f"QQ group info lookup failed: HTTP {status}{detail}")
+        if not isinstance(data, dict):
+            raise RuntimeError("QQ group info lookup returned an invalid response")
+        return data
+
     async def _ensure_access_token(self) -> str:
         """Ensure a valid OAuth2 access token is available.
 
@@ -1575,42 +2197,26 @@ class QQChannel(BaseChannel):
     # Internal: Content parsing helpers
     # =========================================================================
 
-    def _parse_content(self, data: dict[str, object], *, event_type: str = "") -> list[ContentPart]:
-        """Parse message content from QQ event data into ContentPart list."""
+    def _parse_content(self, data: dict[str, object]) -> list[ContentPart]:
+        """Parse message content from QQ event data into ContentPart list.
+
+        Inbound attachments are read exclusively from structured ``attachments``
+        arrays provided by the QQ gateway. Raw chat text in ``content`` is never
+        interpreted as inline media markup so untrusted senders cannot trigger
+        arbitrary outbound media fetches.
+        """
         parts: list[ContentPart] = []
         raw_content = str(data.get("content") or "")
         text_parts: list[str] = []
 
-        # Extract inline media tags
-        for match in _IMG_TAG_RE.finditer(raw_content):
-            parts.append(ImageContent(url=match.group(1)))
-
-        for match in _VIDEO_TAG_RE.finditer(raw_content):
-            parts.append(VideoContent(url=match.group(1)))
-
-        for match in _AUDIO_TAG_RE.finditer(raw_content):
-            parts.append(AudioContent(url=match.group(1)))
-
-        for match in _FILE_TAG_RE.finditer(raw_content):
-            parts.append(FileContent(url=match.group(1)))
-
-        # Strip media tags and @bot mentions to get clean text
-        clean_text = _MEDIA_TAG_RE.sub("", raw_content)
-        clean_text = self._strip_bot_mention(clean_text, data, event_type=event_type)
+        # Strip @bot mentions from user text
+        clean_text = self._strip_bot_mention(raw_content, data)
 
         quoted = self._find_quoted_element(data)
         if quoted is not None:
-            quoted_text = str(quoted.get("content") or "").strip()
             quoted_attachments = quoted.get("attachments") or []
-            quoted_voice_transcripts: list[str] = []
-            if quoted_text:
-                text_parts.append(f"[quoted message: {quoted_text}]")
             if isinstance(quoted_attachments, list):
-                quoted_voice_transcripts = self._append_attachments(parts, quoted_attachments)
-            if not quoted_text and quoted_voice_transcripts:
-                text_parts.append(f"[quoted message: {' '.join(quoted_voice_transcripts)}]")
-            elif not quoted_text and not quoted_attachments:
-                text_parts.append("[quoted message]")
+                self._append_attachments(parts, quoted_attachments)
 
         if clean_text:
             text_parts.append(clean_text)
@@ -1653,13 +2259,21 @@ class QQChannel(BaseChannel):
             # Ensure URL has protocol scheme
             if att_url.startswith("//"):
                 att_url = f"https:{att_url}"
-            elif not att_url.startswith("http"):
+            elif "://" not in att_url and not att_url.startswith(("http:", "https:")):
                 att_url = f"https://{att_url}"
+            filename = str(att.get("filename") or att.get("file_name") or att.get("name") or "")
+            image_attachment = content_type.startswith("image/") or self._is_image_url(att_url, filename)
+            try:
+                _validate_media_url(att_url)
+                if image_attachment:
+                    _require_qq_image_url(att_url)
+            except ValueError:
+                logger.warning("Skipping unsafe QQ attachment URL: %s", att_url[:100])
+                continue
             if att_url in existing_urls:
                 continue
             mime_type = "audio/wav" if is_voice and wav_url else content_type if "/" in content_type else None
-            filename = str(att.get("filename") or att.get("file_name") or att.get("name") or "")
-            if content_type.startswith("image/") or self._is_image_url(att_url, filename):
+            if image_attachment:
                 parts.append(ImageContent(url=att_url, mime_type=mime_type))
             elif content_type.startswith("video/"):
                 parts.append(VideoContent(url=att_url, mime_type=mime_type))
@@ -1670,10 +2284,9 @@ class QQChannel(BaseChannel):
             existing_urls.add(att_url)
         return voice_transcripts
 
-    @staticmethod
-    def _strip_bot_mention(text: str, data: dict[str, object], *, event_type: str) -> str:
-        """Remove only the bot's QQ mention token from agent-facing text."""
-        bot_ids: set[str] = set()
+    def _bot_mention_ids(self, data: dict[str, object]) -> set[str]:
+        """Use the authenticated bot identity and event-local self markers, never AppID."""
+        bot_ids = {self._bot_user_id} if self._bot_user_id else set()
         mentions = data.get("mentions")
         if isinstance(mentions, list):
             for mention in mentions:
@@ -1683,14 +2296,14 @@ class QQChannel(BaseChannel):
                     value = mention.get(key)
                     if value:
                         bot_ids.add(str(value))
+        return bot_ids
 
+    def _strip_bot_mention(self, text: str, data: dict[str, object]) -> str:
+        """Remove only the bot's QQ mention token from agent-facing text."""
         clean = text
-        for bot_id in bot_ids:
+        for bot_id in self._bot_mention_ids(data):
             token = re.compile(rf"<@!?{re.escape(bot_id)}>\s*", re.IGNORECASE)
             clean = token.sub("", clean)
-
-        if event_type in ("GROUP_AT_MESSAGE_CREATE", "AT_MESSAGE_CREATE"):
-            clean = _AT_MENTION_RE.sub("", clean, count=1)
         return clean.strip()
 
     @staticmethod
@@ -1851,6 +2464,7 @@ class QQChannel(BaseChannel):
         """Use QQ's event/structured mention markers as the source of truth."""
         if event_type == "GROUP_AT_MESSAGE_CREATE":
             return True
+        bot_ids = self._bot_mention_ids(data)
         mentions = data.get("mentions")
         if isinstance(mentions, list):
             for mention in mentions:
@@ -1859,10 +2473,10 @@ class QQChannel(BaseChannel):
                 if mention.get("is_you") is True:
                     return True
                 mention_id = mention.get("id") or mention.get("user_openid") or mention.get("member_openid")
-                if mention_id is not None and str(mention_id) == self._config.app_id:
+                if mention_id is not None and str(mention_id) in bot_ids:
                     return True
         content = str(data.get("content") or "")
-        return f"<@!{self._config.app_id}>" in content or f"<@{self._config.app_id}>" in content
+        return any(f"<@!{bot_id}>" in content or f"<@{bot_id}>" in content for bot_id in bot_ids)
 
     @staticmethod
     def _parse_event_timestamp(value: object) -> float:

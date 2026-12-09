@@ -8,12 +8,22 @@ from typing import Any
 EPHEMERAL_PUSH_META = frozenset(
     {
         "msg_id",
+        "msg_idx",
+        "ref_msg_idx",
+        "reply_to_bot",
+        "reply_quote_text",
+        "reply_to_sender_id",
         "message_id",
+        "source_message_id",
+        "reply_to_message_id",
+        "reply_to_text",
+        "reply_to_is_own_bot",
         "_frame",
         "_ws_client",
         "response_url",
         "context_token",
         "webhook_url",
+        "ts",
     },
 )
 
@@ -29,6 +39,12 @@ def alias_subject_fields(
     for name in field_names:
         meta.setdefault(name, subject_id)
     return meta
+
+
+# Durable copy of the latest iLink context token. The ephemeral ``context_token``
+# key is stripped on proactive push; cron reads this one from the session row.
+WEIXIN_CONTEXT_TOKEN_KEY = "weixin_context_token"
+WEIXIN_CONTEXT_TOKEN_MS_KEY = "weixin_context_token_ms"
 
 
 def strip_ephemeral_push_meta(meta: dict[str, Any]) -> dict[str, Any]:

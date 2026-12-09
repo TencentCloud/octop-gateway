@@ -14,10 +14,12 @@ import asyncio
 import contextlib
 import logging
 import mimetypes
+import re
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 
@@ -30,16 +32,34 @@ from octop_gateway.models import (
     FileContent,
     ImageContent,
     InboundMessage,
+    MessageEvent,
     MessageEventType,
     TextContent,
     VideoContent,
 )
 from octop_gateway.push_routing import alias_subject_fields
+from octop_gateway.utils import close_event_stream, split_markdown_chunks
 
 logger = logging.getLogger(__name__)
 
 # Stream reply timeout
 _STREAM_REPLY_TIMEOUT = 10
+_STREAM_UPDATE_INTERVAL = 0.15
+
+
+def _stream_key(frame: object) -> str:
+    """Identity of one WeCom callback reply slot.
+
+    Stream updates and the approval card share this slot. Closing the stream
+    has to use the same key the card will see.
+    """
+    if isinstance(frame, dict):
+        headers = frame.get("headers")
+        if isinstance(headers, dict):
+            req_id = headers.get("req_id")
+            if req_id:
+                return str(req_id)
+    return f"id:{id(frame)}"
 
 
 @dataclass
@@ -96,6 +116,128 @@ class WeComChannel(BaseChannel):
         self._running = False
         # WebSocket connection session ID (generated on each connect/reconnect)
         self._ws_session_id: str | None = None
+        self._seen_messages: OrderedDict[str, None] = OrderedDict()
+        # Unfinished reply_stream bubbles, keyed by callback req_id. An approval
+        # card on the same frame must close the bubble or WeCom keeps breathing.
+        self._open_streams: dict[str, dict[str, Any]] = {}
+        self._open_stream_by_subject: dict[str, str] = {}
+        self._closed_streams: set[str] = set()
+        self._stream_holds: set[str] = set()
+        self._stream_drains: dict[str, asyncio.Task[None]] = {}
+        self._proactive_tool_hint_at: dict[str, float] = {}
+
+    def _is_duplicate(self, msg_id: str) -> bool:
+        """Check and record WeCom msgid for deduplication."""
+        if not msg_id:
+            return False
+        if msg_id in self._seen_messages:
+            self._seen_messages.move_to_end(msg_id)
+            self.dropped_duplicate += 1
+            return True
+        self._seen_messages[msg_id] = None
+        while len(self._seen_messages) > 1000:
+            self._seen_messages.popitem(last=False)
+        return False
+
+    def _note_inbound_frame(
+        self,
+        frame: object,
+        *,
+        chat_id: str = "",
+        subject_ids: tuple[str, ...] = (),
+    ) -> None:
+        key = _stream_key(frame)
+        self._open_streams[key] = {
+            "stream_id": "",
+            "content": "",
+            "frame": frame,
+            "chat_id": chat_id,
+        }
+        for subject_id in subject_ids:
+            if subject_id:
+                self._open_stream_by_subject[subject_id] = key
+
+    def _note_stream(
+        self,
+        frame: object,
+        stream_id: str,
+        content: str,
+        *,
+        finish: bool,
+        subject_ids: tuple[str, ...] = (),
+    ) -> None:
+        key = _stream_key(frame)
+        if finish:
+            self._mark_stream_closed(key)
+            return
+        existing = self._open_streams.get(key)
+        chat_id = str(existing.get("chat_id") or "") if existing else ""
+        self._open_streams[key] = {
+            "stream_id": stream_id,
+            "content": content,
+            "frame": frame,
+            "chat_id": chat_id,
+        }
+        for subject_id in subject_ids:
+            if subject_id:
+                self._open_stream_by_subject[subject_id] = key
+
+    def _lookup_open_stream(self, subject: ChannelSubject) -> tuple[str, dict[str, Any]] | None:
+        """Find the breathing bubble for this chat.
+
+        The approval card is sent from the saved session, which does not keep
+        the callback frame. The live stream is indexed by that frame and by
+        the chat's subject id.
+        """
+        meta = subject.metadata or {}
+        frame = meta.get("_frame")
+        if frame is not None:
+            key = _stream_key(frame)
+            found = self._open_streams.get(key)
+            if found is not None:
+                return key, found
+        ids = [subject.subject_id]
+        for name in ("chat_id", "sender_id", "to_handle"):
+            value = meta.get(name)
+            if value:
+                ids.append(str(value))
+        seen: set[str] = set()
+        for subject_id in ids:
+            if not subject_id or subject_id in seen:
+                continue
+            seen.add(subject_id)
+            key = self._open_stream_by_subject.get(subject_id, "")
+            found = self._open_streams.get(key) if key else None
+            if found is not None:
+                return key, found
+        return None
+
+    def _mark_stream_closed(self, key: str) -> None:
+        self._open_streams.pop(key, None)
+        self._closed_streams.add(key)
+        if len(self._closed_streams) > 64:
+            self._closed_streams.pop()
+        stale = [sid for sid, mapped in self._open_stream_by_subject.items() if mapped == key]
+        for sid in stale:
+            self._open_stream_by_subject.pop(sid, None)
+
+    def _release_stream(self, key: str) -> None:
+        self._closed_streams.discard(key)
+        self._open_streams.pop(key, None)
+        self._stream_holds.discard(key)
+        self._stream_drains.pop(key, None)
+        stale = [sid for sid, mapped in self._open_stream_by_subject.items() if mapped == key]
+        for sid in stale:
+            self._open_stream_by_subject.pop(sid, None)
+
+    async def _stop_stream_drain(self, key: str) -> None:
+        """Wait out an in-flight stream update before closing that bubble."""
+        task = self._stream_drains.get(key)
+        if task is None or task.done():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
     def _default_constraints(self) -> ChannelConstraints:
         return ChannelConstraints(
@@ -134,6 +276,10 @@ class WeComChannel(BaseChannel):
         self._ws_client.on("disconnected", self._on_disconnected)
         self._ws_client.on("error", self._on_error)
         self._ws_client.on("message", self._on_message)
+        # The SDK emits ``event.template_card_event``, not ``template_card_event``.
+        # A click on the short name never arrives, so the turn stays paused.
+        self._ws_client.on("event.template_card_event", self._on_template_card)
+        self._ws_client.on("template_card_event", self._on_template_card)
 
         await self._ws_client.connect()
         logger.info("WeComChannel started (bot_id=%s)", self._config.bot_id[:12])
@@ -153,6 +299,23 @@ class WeComChannel(BaseChannel):
         out = dict(meta)
         alias_subject_fields(out, subject.subject_id, "chat_id")
         return out
+
+    async def _on_tool_start(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Throttle proactive tool-start hints so post-approval tool chains do not hit rate limits."""
+        if not self._constraints.show_tool_hints:
+            return
+        throttle = max(0.0, float(self._constraints.tool_hint_throttle))
+        now = time.monotonic()
+        last = self._proactive_tool_hint_at.get(subject.subject_id)
+        if last is not None and throttle > 0 and (now - last) < throttle:
+            return
+        self._proactive_tool_hint_at[subject.subject_id] = now
+        text = tool_hint_message(event.metadata, self._constraints, phase="start")
+        await self._rate_limited_send(subject, text)
+
+    async def _on_tool_end(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        """Suppress separate TOOL_END bubbles on proactive WeCom replies, matching stream mode."""
+        del subject, event
 
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send text via reply_stream, response_url, or proactive send_message.
@@ -216,16 +379,96 @@ class WeComChannel(BaseChannel):
             logger.warning(msg)
             raise RuntimeError(msg)
 
+        chunks = (split_markdown_chunks(text, 1800) if len(text.encode("utf-8")) > 4000 else [text]) or [text]
         try:
-            await client.send_message(
-                chat_id,
-                {"msgtype": "markdown", "markdown": {"content": text}},
-            )
+            for chunk in chunks:
+                await client.send_message(
+                    chat_id,
+                    {"msgtype": "markdown", "markdown": {"content": chunk}},
+                )
             logger.info("WeComChannel sent via send_message: chat_id=%s", str(chat_id)[:16])
         except Exception as exc:  # pylint: disable=broad-except
             # The SDK does not expose a stable exception hierarchy for proactive sends.
             logger.exception("WeComChannel send_message failed")
             raise RuntimeError("WeCom send_message failed") from exc
+
+    def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
+        from octop_gateway.approval import ApprovalPrompt, wecom_template_card
+
+        del subject
+        if self._ws_client is None or not isinstance(prompt, ApprovalPrompt):
+            return None
+        return wecom_template_card(prompt)
+
+    async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
+        client = self._ws_client
+        if client is None or not isinstance(card, dict):
+            return False
+        meta = subject.metadata or {}
+        frame = meta.get("_frame")
+        located = self._lookup_open_stream(subject)
+        if located is not None:
+            key, open_stream = located
+            # Stop a coalesced update that would otherwise land after the
+            # finish frame and turn the breathing animation back on.
+            self._stream_holds.add(key)
+            await self._stop_stream_drain(key)
+            open_stream = self._open_streams.get(key) or open_stream
+            stream_frame = open_stream.get("frame") or frame
+            stream_id = str(open_stream.get("stream_id") or "")
+            if stream_frame is not None and stream_id:
+                # WeCom WebSocket ``aibot_respond_msg`` does not support
+                # ``stream_with_template_card``: finish the open stream first,
+                # then push the template card via ``aibot_send_msg``.
+                content = open_stream.get("content") or " "
+                await client.reply_stream(
+                    frame=stream_frame,
+                    stream_id=stream_id,
+                    content=content,
+                    finish=True,
+                )
+                self._mark_stream_closed(key)
+                chat_id = meta.get("chat_id") or str(open_stream.get("chat_id") or "") or subject.subject_id
+                if not chat_id:
+                    return False
+                self._mark_receipt_attempted()
+                await client.send_message(
+                    chat_id,
+                    {"msgtype": "template_card", "template_card": card},
+                )
+                self._mark_receipt_delivered()
+                logger.info("WeComChannel sent approval card via send_message: chat_id=%s", str(chat_id)[:16])
+                return True
+            if stream_frame is not None:
+                self._mark_receipt_attempted()
+                await client.reply_template_card(stream_frame, card)
+                self._mark_receipt_delivered()
+                self._mark_stream_closed(key)
+                logger.info("WeComChannel sent approval card via reply_template_card")
+                return True
+        if frame:
+            self._mark_receipt_attempted()
+            await client.reply_template_card(frame, card)
+            self._mark_receipt_delivered()
+            self._mark_stream_closed(_stream_key(frame))
+            logger.info("WeComChannel sent approval card via reply_template_card")
+            return True
+        chat_id = meta.get("chat_id") or subject.subject_id
+        if not chat_id:
+            return False
+        self._mark_receipt_attempted()
+        await client.send_message(chat_id, {"msgtype": "template_card", "template_card": card})
+        self._mark_receipt_delivered()
+        logger.info("WeComChannel sent approval card via send_message: chat_id=%s", str(chat_id)[:16])
+        return True
+
+    def replace_approval_card(self, decision: object, source: object = None) -> object | None:
+        from octop_gateway.approval import ApprovalDecision, wecom_settled_card
+
+        del source
+        if not isinstance(decision, ApprovalDecision):
+            return None
+        return wecom_settled_card(decision.request_id, decision.label)
 
     async def _send_content(self, subject: ChannelSubject, parts: list[ContentPart]) -> None:
         """Send text via stream reply and media via native WeCom messages."""
@@ -346,12 +589,13 @@ class WeComChannel(BaseChannel):
                     exc_info=True,
                 )
 
-    async def handle_inbound(self, raw_payload: Any) -> None:
-        """Override: stream deltas progressively via WeCom reply_stream.
+    async def _process_inbound(self, message: InboundMessage, subject: ChannelSubject) -> bool:
+        """Process inbound message with WeCom streaming reply support.
 
         Instead of accumulating all deltas and sending once (BaseChannel default),
-        sends progressive updates via reply_stream(finish=False) as tokens arrive.
-        WeCom displays the content incrementally with a thinking bubble effect.
+        sends progressive updates via reply_stream(finish=False) as tokens arrive,
+        while inheriting shared preparation, per-dispatch filtering, and
+        finalization from :meth:`BaseChannel.handle_inbound`.
 
         Constraint integration:
           - One :meth:`_acquire_rate_slot` is taken at the top: each
@@ -360,38 +604,143 @@ class WeComChannel(BaseChannel):
           - When ``reply_timeout > 0`` and ``timeout_strategy == "placeholder"``,
             the wait for the *first* processor event is bounded; if the
             first token does not arrive in time, a placeholder is streamed
-            so WeCom does not drop the connection. Streaming continues
-            normally afterwards.
+            so WeCom does not drop the connection (skipped when a per-dispatch
+            text filter is active). Streaming continues normally afterwards.
           - The error path uses :attr:`ChannelConstraints.placeholder_text`
             so manager-level overrides take effect.
         """
-        message = self.parse_inbound(raw_payload)
-
-        # Auto-persist media if backend configured
-        if self._media_backend:
-            await self._persist_media(message)
-
-        self._track_subject(message)
         meta = message.metadata
 
         ws_client = meta.get("_ws_client", self._ws_client)
         frame = meta.get("_frame")
 
-        # If no frame/ws_client available, fall back to BaseChannel behavior
+        # If no frame/ws_client available, fall back to BaseChannel buffered delivery
         if not ws_client or not frame:
-            await super().handle_inbound(raw_payload)
-            return
+            try:
+                return await super()._process_inbound(message, subject)
+            finally:
+                self._proactive_tool_hint_at.pop(subject.subject_id, None)
+
+        stream_key = _stream_key(frame)
+        self._release_stream(stream_key)
+        self._note_inbound_frame(
+            frame,
+            chat_id=subject.subject_id,
+            subject_ids=(
+                subject.subject_id,
+                str(meta.get("chat_id") or ""),
+                str(meta.get("sender_id") or ""),
+            ),
+        )
 
         # One rate-limit slot for the whole stream reply.
-        await self._acquire_rate_slot()
+        try:
+            await self._acquire_rate_slot()
+        except BaseException:
+            self._release_stream(stream_key)
+            raise
 
         from wecom_aibot_sdk import generate_req_id
 
         stream_id = generate_req_id("him")
-        content_buffer: list[str] = []
+        raw_content_parts: list[str] = []
+        filtered_content_parts: list[str] = []
         thinking_buffer: list[str] = []
         media_buffer: list[ContentPart] = []
         stream_open = False
+        last_sent_content = ""
+        pending_content: str | None = None
+        pending_finish = False
+        last_sent_at = 0.0
+        drain_task: asyncio.Task[None] | None = None
+        stream_error: Exception | None = None
+        filter_failed = False
+        processing_succeeded = False
+        show_thinking = self.should_show_thinking()
+
+        async def _send_stream_now(content: str, *, finish: bool) -> None:
+            nonlocal stream_open, last_sent_content, last_sent_at
+            self._mark_receipt_attempted()
+            await ws_client.reply_stream(
+                frame=frame,
+                stream_id=stream_id,
+                content=content,
+                finish=finish,
+            )
+            self._mark_receipt_delivered()
+            stream_open = True
+            last_sent_content = content
+            last_sent_at = time.monotonic()
+            chat_id = str(meta.get("chat_id") or "")
+            sender_id = str(meta.get("sender_id") or "")
+            self._note_stream(
+                frame,
+                stream_id,
+                content,
+                finish=finish,
+                subject_ids=(subject.subject_id, chat_id, sender_id),
+            )
+
+        async def _drain_stream() -> None:
+            nonlocal pending_content, pending_finish, stream_error
+            try:
+                while pending_content is not None:
+                    if _stream_key(frame) in self._stream_holds:
+                        pending_content = None
+                        pending_finish = False
+                        return
+                    wait = _STREAM_UPDATE_INTERVAL - (time.monotonic() - last_sent_at)
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    content = pending_content
+                    finish = pending_finish
+                    pending_content = None
+                    pending_finish = False
+                    await _send_stream_now(content, finish=finish)
+                    if finish:
+                        return
+            except Exception as exc:  # pylint: disable=broad-except
+                stream_error = exc
+                pending_content = None
+                pending_finish = False
+
+        async def _send_stream(content: str, *, finish: bool) -> None:
+            nonlocal pending_content, pending_finish, drain_task
+            if stream_error is not None:
+                raise stream_error
+            if stream_key in self._stream_holds or stream_key in self._closed_streams:
+                return
+            if not finish and drain_task is None and last_sent_at == 0.0:
+                await _send_stream_now(content, finish=False)
+                return
+            pending_content = content
+            pending_finish = finish
+            if drain_task is None or drain_task.done():
+                drain_task = asyncio.create_task(_drain_stream(), name="wecom-stream-drain")
+                self._stream_drains[stream_key] = drain_task
+            if finish:
+                await drain_task
+                if stream_error is not None:
+                    raise stream_error
+
+        def _append_body_chunk(chunk: str) -> str | None:
+            nonlocal filter_failed
+            if not chunk or filter_failed:
+                return None
+            raw_content_parts.append(chunk)
+            visible = chunk
+            if not show_thinking and "<think>" in visible:
+                visible = re.sub(r"<think>.*?</think>", "", visible, flags=re.DOTALL)
+                visible = re.sub(r"<think>.*$", "", visible, flags=re.DOTALL)
+            if not visible:
+                return ""
+            filtered = self._filter_outbound_text(visible, clean=False)
+            if filtered is None:
+                filter_failed = True
+                return None
+            if filtered:
+                filtered_content_parts.append(filtered)
+            return filtered
 
         # First-token timeout handling: if reply_timeout is configured and
         # the first event does not arrive in (timeout * 0.8) seconds, emit
@@ -404,30 +753,40 @@ class WeComChannel(BaseChannel):
         first_event = None
         if self._constraints.reply_timeout > 0 and self._constraints.timeout_strategy == "placeholder":
             first_task: asyncio.Task[Any] = asyncio.create_task(iterator.__anext__())  # type: ignore[arg-type]
-            done, _pending = await asyncio.wait(
-                [first_task],
-                timeout=self._constraints.reply_timeout * 0.8,
-            )
-            if not done:
-                # Timeout fired — stream a placeholder, then keep waiting.
-                placeholder = self._constraints.placeholder_text
-                if placeholder:
-                    try:
-                        await ws_client.reply_stream(
-                            frame=frame,
-                            stream_id=stream_id,
-                            content=placeholder,
-                            finish=False,
-                        )
-                        stream_open = True
-                    except Exception:  # pylint: disable=broad-except
-                        # A placeholder failure must not cancel the underlying processor.
-                        logger.debug("WeCom placeholder reply_stream failed", exc_info=True)
             try:
-                first_event = await first_task
-            except StopAsyncIteration:
-                # Processor produced no events at all — nothing to stream.
-                return
+                done, _pending = await asyncio.wait(
+                    [first_task],
+                    timeout=self._constraints.reply_timeout * 0.8,
+                )
+                if (
+                    not done
+                    and not self._has_outbound_text_filter()
+                    and stream_key not in self._closed_streams
+                    and stream_key not in self._stream_holds
+                ):
+                    # Timeout fired — stream a placeholder, then keep waiting.
+                    placeholder = self._constraints.placeholder_text
+                    if placeholder:
+                        try:
+                            await _send_stream(placeholder, finish=False)
+                        except Exception:  # pylint: disable=broad-except
+                            # A placeholder failure must not cancel the underlying processor.
+                            logger.debug("WeCom placeholder reply_stream failed", exc_info=True)
+                try:
+                    first_event = await first_task
+                except StopAsyncIteration:
+                    # Processor produced no events at all — nothing to stream.
+                    await close_event_stream(iterator)
+                    self._release_stream(stream_key)
+                    return False
+            except BaseException:
+                if not first_task.done():
+                    first_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await first_task
+                await close_event_stream(iterator)
+                self._release_stream(stream_key)
+                raise
 
         async def _events() -> Any:
             if first_event is not None:
@@ -435,115 +794,178 @@ class WeComChannel(BaseChannel):
             async for ev in iterator:
                 yield ev
 
+        events = _events()
         try:
-            async for event in _events():
+            async for event in events:
                 if event.type == MessageEventType.TYPING:
                     pass  # WeCom shows thinking bubble on first stream chunk
 
                 elif event.type == MessageEventType.THINKING_DELTA:
-                    if self._constraints.show_thinking:
+                    if show_thinking and not filter_failed:
+                        added_thinking = False
                         for part in event.content:
                             if isinstance(part, TextContent) and part.text:
-                                thinking_buffer.append(part.text)
-                        thinking_text = self._constraints.thinking_template.format(
-                            content="".join(thinking_buffer).strip()
-                        )
-                        await ws_client.reply_stream(
-                            frame=frame,
-                            stream_id=stream_id,
-                            content=thinking_text,
-                            finish=False,
-                        )
-                        stream_open = True
+                                filtered_part = self._filter_outbound_text(part.text, clean=False)
+                                if filtered_part is None:
+                                    filter_failed = True
+                                    break
+                                if filtered_part:
+                                    thinking_buffer.append(filtered_part)
+                                    added_thinking = True
+                        if added_thinking and not filter_failed:
+                            thinking_text = self._constraints.thinking_template.format(
+                                content="".join(thinking_buffer).strip()
+                            )
+                            await _send_stream(thinking_text, finish=False)
+
+                elif event.type == MessageEventType.THINKING:
+                    if show_thinking and not filter_failed:
+                        for part in event.content:
+                            if isinstance(part, TextContent) and part.text:
+                                filtered_part = self._filter_outbound_text(part.text, clean=True)
+                                if filtered_part is None:
+                                    filter_failed = True
+                                    break
+                                if filtered_part.strip():
+                                    thinking_text = self._constraints.thinking_template.format(
+                                        content=filtered_part.strip()
+                                    )
+                                    await _send_stream(thinking_text, finish=False)
 
                 elif event.type == MessageEventType.FLUSH:
                     thinking_buffer.clear()
 
                 elif event.type == MessageEventType.DELTA:
+                    added = False
                     for part in event.content:
                         if isinstance(part, TextContent) and part.text:
-                            content_buffer.append(part.text)
-                    full_text = "".join(content_buffer)
-                    if full_text:
-                        await ws_client.reply_stream(
-                            frame=frame,
-                            stream_id=stream_id,
-                            content=full_text,
-                            finish=False,
-                        )
-                        stream_open = True
+                            piece = _append_body_chunk(part.text)
+                            if piece:
+                                added = True
+                    if added and not filter_failed:
+                        full_text = "".join(filtered_content_parts)
+                        if full_text.strip():
+                            await _send_stream(full_text, finish=False)
 
                 elif event.type == MessageEventType.TOOL_START:
-                    if self._constraints.show_tool_hints:
+                    if self._constraints.show_tool_hints and not filter_failed:
                         hint = tool_hint_message(
                             event.metadata,
                             self._constraints,
                             phase="start",
                         )
-                        await ws_client.reply_stream(
-                            frame=frame,
-                            stream_id=stream_id,
-                            content=hint,
-                            finish=False,
-                        )
-                        stream_open = True
+                        filtered_hint = self._filter_outbound_text(hint, clean=True)
+                        if filtered_hint is None:
+                            filter_failed = True
+                        elif filtered_hint.strip():
+                            await _send_stream(filtered_hint, finish=False)
 
                 elif event.type == MessageEventType.TOOL_END:
                     pass
 
                 elif event.type == MessageEventType.ERROR:
                     error_text = event.error or "An unexpected error occurred."
-                    await ws_client.reply_stream(
-                        frame=frame,
-                        stream_id=stream_id,
-                        content=error_text,
-                        finish=True,
-                    )
-                    return
+                    filtered_err = self._filter_outbound_text(error_text, clean=True)
+                    if filtered_err and filtered_err.strip():
+                        await _send_stream(filtered_err, finish=True)
+                    elif stream_open:
+                        await _send_stream(last_sent_content, finish=True)
+                    # This return skips the tail that releases the stream. A
+                    # later turn on the same callback frame must be allowed to
+                    # open a new bubble.
+                    self._release_stream(_stream_key(frame))
+                    return False
 
                 elif event.type == MessageEventType.MESSAGE:
                     from octop_gateway.utils import extract_media, extract_text
 
                     text = extract_text(event.content)
                     if text:
-                        content_buffer.append(text)
+                        raw_current = "".join(raw_content_parts)
+                        if not raw_current:
+                            _append_body_chunk(text)
+                        elif text.startswith(raw_current):
+                            suffix = text[len(raw_current) :]
+                            if suffix:
+                                _append_body_chunk(suffix)
+                        elif raw_current.startswith(text):
+                            pass
+                        else:
+                            _append_body_chunk(text)
                     media_buffer.extend(extract_media(event.content))
 
                 elif event.type == MessageEventType.COMPLETED:
+                    processing_succeeded = True
                     break
 
         except Exception:  # pylint: disable=broad-except
             # The processor and SDK stream are independent extension boundaries.
             logger.exception("WeComChannel streaming error")
-            error_text = self._constraints.placeholder_text or "An unexpected error occurred."
-            await ws_client.reply_stream(
-                frame=frame,
-                stream_id=stream_id,
-                content=error_text,
-                finish=True,
-            )
-            return
+            if stream_key not in self._closed_streams:
+                error_text = self._constraints.placeholder_text or "An unexpected error occurred."
+                filtered_err = self._filter_outbound_text(error_text, clean=True)
+                if filtered_err and filtered_err.strip():
+                    await _send_stream(filtered_err, finish=True)
+                elif stream_open:
+                    await _send_stream(last_sent_content, finish=True)
+            self._release_stream(stream_key)
+            return False
+        except BaseException:
+            self._release_stream(stream_key)
+            raise
+
+        finally:
+            if drain_task is not None and not drain_task.done():
+                drain_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await drain_task
+            await close_event_stream(events)
+            await close_event_stream(iterator)
+
+        if processing_succeeded and not filter_failed:
+            tail = self._finish_outbound_text_filter(clean=False)
+            if tail is None:
+                filter_failed = True
+            elif tail:
+                filtered_content_parts.append(tail)
+        elif processing_succeeded and filter_failed:
+            self._suppress_outbound_text_filter_finish()
+
+        stream_key = _stream_key(frame)
+        already_closed = stream_key in self._closed_streams
+        if filter_failed:
+            if not already_closed and (stream_open or pending_content is not None):
+                await _send_stream(pending_content or last_sent_content, finish=True)
+            self._release_stream(stream_key)
+            return False
 
         # Close a text stream before replying with native media messages.
-        final_text = "".join(content_buffer)
-        if final_text or stream_open or not media_buffer:
-            await ws_client.reply_stream(
-                frame=frame,
-                stream_id=stream_id,
-                content=final_text or "✅",
-                finish=True,
-            )
+        # An approval card already sent finish=True on this frame; another
+        # reply_stream keeps the breathing animation (or fails the req_id).
+        final_text = "".join(filtered_content_parts)
+        if not already_closed:
+            if final_text.strip():
+                await _send_stream(final_text, finish=True)
+            elif stream_open:
+                await _send_stream(last_sent_content or "✅", finish=True)
+            elif not media_buffer and not self._has_outbound_text_filter():
+                await _send_stream("✅", finish=True)
+        self._release_stream(stream_key)
 
         if media_buffer:
             subject_id = message.channel_subject.subject_id if message.channel_subject else ""
             media_meta = dict(meta)
-            if final_text or stream_open:
+            if final_text.strip() or stream_open:
                 # The callback frame has already completed its stream reply;
                 # send subsequent media proactively to the same chat.
                 media_meta.pop("_frame", None)
             reply_subject = ChannelSubject(subject_id=subject_id, metadata=media_meta)
             for media in media_buffer:
+                self._mark_receipt_attempted()
                 await self._send_media(reply_subject, media)
+                self._mark_receipt_delivered()
+
+        return processing_succeeded
 
     def parse_inbound(self, raw_payload: Any) -> InboundMessage:
         """Parse WebSocket message frame into InboundMessage.
@@ -641,23 +1063,45 @@ class WeComChannel(BaseChannel):
         if not content_parts:
             content_parts.append(TextContent(text=""))
 
+        is_group = chat_type == "group" and bool(chat_id)
+        subject_id = chat_id if is_group else sender_id
+        subject_chat_type: Literal["direct", "group"] = "group" if is_group else "direct"
+        msg_id = str(data.get("msgid", "") or "")
+        metadata: dict[str, Any] = {
+            "to_handle": subject_id,
+            "sender_id": sender_id,
+            "chat_id": chat_id,
+            "chat_type": chat_type,
+            "msgid": msg_id,
+            "message_id": msg_id,
+            "bot_mentioned": True,
+            "response_url": data.get("response_url", ""),
+            "_media_aes_keys": media_aes_keys,
+            "_ws_client": self._ws_client,
+        }
+        if not data.get("_proactive_reply"):
+            metadata["_frame"] = data.get("_frame", data)
+
+        quote_obj = data.get("quote")
+        if isinstance(quote_obj, dict):
+            q_text_obj = quote_obj.get("text")
+            q_text = q_text_obj.get("content", "") if isinstance(q_text_obj, dict) else str(q_text_obj or "")
+            if q_text.strip():
+                metadata["reply_quote_text"] = q_text.strip()
+                metadata["reply_to_text"] = q_text.strip()
+
         return InboundMessage(
             channel_id=self.channel_id,
             channel_type=self.channel_type,
             tenant_id=self._tenant_id,
-            channel_subject=ChannelSubject(subject_id=sender_id, metadata={}),
+            channel_subject=ChannelSubject(
+                subject_id=subject_id,
+                chat_type=subject_chat_type,
+                metadata=metadata,
+            ),
             channel_session_id=session_id,
             content=content_parts,
-            metadata={
-                "to_handle": sender_id,
-                "chat_id": chat_id,
-                "chat_type": chat_type,
-                "msgid": data.get("msgid", ""),
-                "response_url": data.get("response_url", ""),
-                "_media_aes_keys": media_aes_keys,
-                "_ws_client": self._ws_client,
-                "_frame": data.get("_frame", data),
-            },
+            metadata=metadata,
         )
 
     # --- Event handlers ---
@@ -691,15 +1135,96 @@ class WeComChannel(BaseChannel):
             }
         }
         """
-        body = frame.get("body") or {}
+        raw_body = frame.get("body")
+        body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
         msg_type = body.get("msgtype", "")
+        raw_event = body.get("event")
+        event: dict[str, Any] = raw_event if isinstance(raw_event, dict) else {}
+        event_type = str(event.get("eventtype") or "")
+
+        # Button clicks arrive as msgtype=event, eventtype=template_card_event.
+        # Treating only msgtype=template_card_event drops the click, so the turn
+        # never resumes.
+        if msg_type == "template_card_event" or event_type == "template_card_event":
+            await self._on_template_card(frame)
+            return
 
         # Skip non-message events
         if msg_type not in ("text", "image", "file", "voice", "video", "mixed"):
             logger.debug("WeComChannel ignoring msgtype=%s", msg_type)
             return
 
+        msg_id = str(body.get("msgid") or "")
+        if self._is_duplicate(msg_id):
+            logger.debug("Duplicate WeCom message ignored: %s", msg_id)
+            return
+        self.note_inbound()
+
         # Enqueue body with frame reference for reply routing
         payload = dict(body)
         payload["_frame"] = frame
         self.enqueue(payload)
+
+    async def _on_template_card(self, frame: dict[str, Any]) -> None:
+        """Enqueue a template-card click as text the host already routes."""
+        from octop_gateway.approval import ApprovalDecision, unpack_wecom_choice
+
+        raw_body = frame.get("body")
+        body: dict[str, Any] | None = (
+            raw_body if isinstance(raw_body, dict) else frame if isinstance(frame, dict) else None
+        )
+        if body is None:
+            return
+        raw_event = body.get("event")
+        event: dict[str, Any] = raw_event if isinstance(raw_event, dict) else {}
+        raw_card_event = event.get("template_card_event")
+        card_event: dict[str, Any] = raw_card_event if isinstance(raw_card_event, dict) else event
+        request_id = str(card_event.get("task_id") or body.get("task_id") or "").strip()
+        raw_key = str(card_event.get("event_key") or body.get("event_key") or "").strip()
+        choice_id, explicit = unpack_wecom_choice(raw_key)
+        msg_id = str(body.get("msgid") or "")
+        if msg_id and self._is_duplicate(msg_id):
+            return
+        decision = self.accept_approval_click(request_id, choice_id, explicit)
+        if not isinstance(decision, ApprovalDecision):
+            return
+        body_from = body.get("from")
+        event_from = event.get("from")
+        card_from = card_event.get("from")
+        sender: dict[str, Any] = body_from if isinstance(body_from, dict) else {}
+        if not sender and isinstance(event_from, dict):
+            sender = event_from
+        if not sender and isinstance(card_from, dict):
+            sender = card_from
+        chat_type = body.get("chattype") or event.get("chattype") or card_event.get("chattype") or "single"
+        chat_id = body.get("chatid") or event.get("chatid") or card_event.get("chatid") or ""
+        # Do not stream the answer on this event frame. WeCom rejects that
+        # reply and the resumed turn is cancelled. The continuation is a new
+        # chat message; this callback only retires the buttons.
+        payload = {
+            "msgid": f"card:{request_id}:{choice_id}",
+            "msgtype": "text",
+            "from": sender or {"userid": "unknown"},
+            "chattype": chat_type,
+            "chatid": chat_id,
+            "text": {"content": decision.reply_text},
+            "_proactive_reply": True,
+        }
+        if not decision.first:
+            await self._retire_template_card(frame, decision)
+            return
+        self.note_inbound()
+        self.enqueue(payload)
+        logger.info("WeCom template card click request=%s choice=%s", request_id, choice_id)
+        await self._retire_template_card(frame, decision)
+
+    async def _retire_template_card(self, frame: dict[str, Any], decision: object) -> None:
+        """Replace the clicked buttons with grey text that cannot be clicked again."""
+        client = self._ws_client
+        card = self.replace_approval_card(decision)
+        if client is None or card is None or not isinstance(frame, dict) or "cmd" not in frame:
+            return
+        try:
+            await asyncio.wait_for(client.update_template_card(frame, card), timeout=4)
+        except Exception:
+            logger.exception("WeCom template card update failed")

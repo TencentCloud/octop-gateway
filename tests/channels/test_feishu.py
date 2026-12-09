@@ -13,12 +13,23 @@ Requires: FEISHU_APP_ID and FEISHU_APP_SECRET environment variables
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from octop_gateway.channels.feishu import FeishuChannel, FeishuConfig
+from octop_gateway.channels.feishu import (
+    FeishuChannel,
+    FeishuConfig,
+    _install_thread_local_loop,
+)
+from octop_gateway.channels.feishu_dedup import FeishuDedupStore
 from octop_gateway.constraints import ChannelConstraints
 from octop_gateway.models import (
     ChannelSubject,
@@ -63,6 +74,85 @@ class TestFeishuChannelUnit:
         config = _make_config()
         assert config.app_id == _FEISHU_APP_ID
         assert config.app_secret == _FEISHU_APP_SECRET
+        assert config.domain == "feishu"
+
+    def test_lark_international_domain_resolution(self) -> None:
+        lark_cfg = FeishuConfig(app_id="cli_1", app_secret="sec_1", domain="lark")
+        ch = FeishuChannel(processor=_noop_processor, config=lark_cfg)
+        assert ch._api_base == "https://open.larksuite.com/open-apis"
+        assert ch._ws_domain == "https://open.larksuite.com"
+
+        custom_cfg = FeishuConfig(app_id="cli_1", app_secret="sec_1", domain="https://open.larksuite.com")
+        ch2 = FeishuChannel(processor=_noop_processor, config=custom_cfg)
+        assert ch2._api_base == "https://open.larksuite.com/open-apis"
+        assert ch2._ws_domain == "https://open.larksuite.com"
+
+    async def test_fetch_remote_media_auth_uses_parsed_host(self) -> None:
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        ch._tenant_token = "tenant-token"
+        ch._token_expires_at = time.time() + 3600
+        seen: list[dict[str, str]] = []
+
+        class _Resp:
+            content_type = "image/png"
+
+            def raise_for_status(self) -> None:
+                return None
+
+            async def read(self) -> bytes:
+                return b"img"
+
+            async def __aenter__(self) -> _Resp:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+        def _get(url: str, headers: dict[str, str] | None = None, **_kwargs: object) -> _Resp:
+            seen.append(dict(headers or {}))
+            return _Resp()
+
+        http = MagicMock()
+        http.closed = False
+        http.get = MagicMock(side_effect=_get)
+        ch._http = http
+
+        await ch.fetch_remote_media("https://open.feishu.cn/open-apis/im/v1/images/img")
+        await ch.fetch_remote_media("https://evil.example/path?x=open.feishu.cn")
+        await ch.fetch_remote_media("https://open.feishu.cn.evil.example/open-apis/file")
+        await ch.fetch_remote_media("https://not-feishu.example/open-apis/file")
+
+        assert seen[0]["Authorization"] == "Bearer tenant-token"
+        assert seen[1] == {}
+        assert seen[2] == {}
+        assert seen[3] == {}
+
+        custom = FeishuChannel(
+            processor=_noop_processor,
+            config=FeishuConfig(app_id="cli_1", app_secret="sec_1", domain="https://custom.example"),
+        )
+        custom._tenant_token = "custom-token"
+        custom._token_expires_at = time.time() + 3600
+        custom._http = http
+        await custom.fetch_remote_media("https://custom.example/open-apis/im/v1/images/img")
+        assert seen[4]["Authorization"] == "Bearer custom-token"
+
+    def test_parse_inbound_parent_id_and_quote(self) -> None:
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        payload = {
+            "message_id": "om_child",
+            "parent_id": "om_parent",
+            "reply_quote_text": "Quoted parent text",
+            "message_type": "text",
+            "content": '{"text":"my reply"}',
+            "chat_id": "oc_chat001",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_abc123", "sender_type": "user"},
+        }
+        msg = ch.parse_inbound(payload)
+        assert msg.metadata["parent_id"] == "om_parent"
+        assert msg.metadata["reply_to_message_id"] == "om_parent"
+        assert msg.metadata["reply_quote_text"] == "Quoted parent text"
 
     def test_parse_inbound_text(self) -> None:
         ch = FeishuChannel(processor=_noop_processor, config=_make_config())
@@ -136,6 +226,7 @@ class TestFeishuChannelUnit:
         assert msg.channel_subject is not None
         assert msg.channel_subject.chat_type == "group"
         assert msg.metadata["bot_mentioned"] is True
+        assert msg.metadata["has_mentions"] is True
         assert msg.metadata["sender_id"] == "ou_human"
         assert "@_user_1" not in msg.text
         assert "please help" in msg.text
@@ -156,6 +247,7 @@ class TestFeishuChannelUnit:
         }
         msg = ch.parse_inbound(payload)
         assert msg.metadata["bot_mentioned"] is False
+        assert msg.metadata["has_mentions"] is False
 
     def test_parse_inbound_image(self) -> None:
         ch = FeishuChannel(processor=_noop_processor, config=_make_config())
@@ -311,6 +403,105 @@ class TestFeishuChannelUnit:
         resolved = ch.resolve_push_subject(subject)
         assert resolved.metadata.get("chat_type") == "dm"
         assert resolved.metadata.get("to_handle") == "ou_abc123"
+
+    def test_dedup_is_shared_by_channel_id(self) -> None:
+        first = FeishuChannel(processor=_noop_processor, config=_make_config(), channel_id="ch-mem")
+        second = FeishuChannel(processor=_noop_processor, config=_make_config(), channel_id="ch-mem")
+        other = FeishuChannel(processor=_noop_processor, config=_make_config(), channel_id="ch-other")
+        assert first._is_duplicate("om_mem_shared") is False
+        assert second._is_duplicate("om_mem_shared") is True
+        assert other._is_duplicate("om_mem_shared") is False
+
+    def test_dedup_survives_a_new_instance_when_sqlite_is_configured(self, tmp_path: Path) -> None:
+        config = FeishuConfig(
+            app_id=_FEISHU_APP_ID,
+            app_secret=_FEISHU_APP_SECRET,
+            dedup_db_path=str(tmp_path / "feishu-dedup.sqlite"),
+        )
+        first = FeishuChannel(processor=_noop_processor, config=config, channel_id="ch-db")
+        assert first._is_duplicate("om_db_shared") is False
+        with FeishuChannel._shared_seen_lock:
+            FeishuChannel._shared_seen_ids.pop(("ch-db", "om_db_shared"), None)
+        second = FeishuChannel(processor=_noop_processor, config=config, channel_id="ch-db")
+        assert second._is_duplicate("om_db_shared") is True
+        assert second.dropped_duplicate == 0
+
+    def test_stale_message_is_dropped_before_enqueue(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("OCTOP_FEISHU_MAX_MSG_AGE_SECONDS", raising=False)
+        channel = FeishuChannel(processor=_noop_processor, config=_make_config(), channel_id="ch-stale")
+        channel._running = True
+        enqueued: list[object] = []
+        channel._enqueue_callback = enqueued.append
+        old_ms = int((time.time() - 3600) * 1000)
+        channel._on_message_event(_feishu_event("om_stale", old_ms))
+        assert enqueued == []
+        assert channel.dropped_stale == 1
+
+    def test_fresh_message_is_enqueued(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("OCTOP_FEISHU_MAX_MSG_AGE_SECONDS", raising=False)
+        channel = FeishuChannel(processor=_noop_processor, config=_make_config(), channel_id="ch-fresh")
+        channel._running = True
+        enqueued: list[object] = []
+        channel._enqueue_callback = enqueued.append
+        channel._on_message_event(_feishu_event("om_fresh", int(time.time() * 1000)))
+        assert len(enqueued) == 1
+        assert channel.dropped_stale == 0
+        assert channel.last_inbound_at is not None
+
+    def test_age_gate_can_be_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("OCTOP_FEISHU_MAX_MSG_AGE_SECONDS", "0")
+        channel = FeishuChannel(processor=_noop_processor, config=_make_config(), channel_id="ch-noge")
+        channel._running = True
+        enqueued: list[object] = []
+        channel._enqueue_callback = enqueued.append
+        old_ms = int((time.time() - 3600) * 1000)
+        channel._on_message_event(_feishu_event("om_old_allowed", old_ms))
+        assert len(enqueued) == 1
+
+    def test_reaction_event_is_acknowledged(self) -> None:
+        import lark_oapi as lark
+
+        channel = FeishuChannel(processor=_noop_processor, config=_make_config(), channel_id="ch-react")
+        handler = channel._build_event_handler(lark)
+        assert "p2.im.message.reaction.created_v1" in handler._processorMap
+        assert "p2.im.message.reaction.deleted_v1" in handler._processorMap
+        payload = json.dumps(
+            {
+                "schema": "2.0",
+                "header": {
+                    "event_id": "evt_reaction",
+                    "event_type": "im.message.reaction.created_v1",
+                    "create_time": "1716700000000",
+                    "token": "",
+                    "app_id": "cli_x",
+                    "tenant_key": "t",
+                },
+                "event": {"message_id": "om_1"},
+            }
+        ).encode()
+        assert handler._do_without_validation(payload) is None
+
+    def test_dedup_store_expires_ids(self, tmp_path: Path) -> None:
+        store = FeishuDedupStore(tmp_path / "seen.sqlite")
+        assert store.already_seen("c", "m", now=0, ttl_seconds=10) is False
+        assert store.already_seen("c", "m", now=5, ttl_seconds=10) is True
+        assert store.already_seen("c", "m", now=11, ttl_seconds=10) is False
+
+
+def _feishu_event(message_id: str, create_time: int) -> SimpleNamespace:
+    message = SimpleNamespace(
+        message_id=message_id,
+        message_type="text",
+        content='{"text":"hi"}',
+        chat_id="oc_chat",
+        chat_type="p2p",
+        thread_id="",
+        mentions=None,
+        create_time=create_time,
+    )
+    sender = SimpleNamespace(sender_type="user", sender_id=SimpleNamespace(open_id="ou_user"))
+    header = SimpleNamespace(create_time=str(create_time), event_id="evt")
+    return SimpleNamespace(event=SimpleNamespace(message=message, sender=sender), header=header)
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +845,53 @@ class TestFeishuChannelExtendedUnit:
         ch._last_ws_activity_at = time.time()
         assert ch._ws_is_unhealthy() is False
 
+    def test_ws_loop_proxy_awaits_connection_on_its_own_thread(self) -> None:
+        """Each thread drives its own connection through the shared module attribute.
+
+        A live connection owns futures bound to its loop. When two channel
+        threads share one module-level ``loop``, awaiting the other thread's
+        future raises ``... attached to a different loop`` and the receive loop
+        dies. The proxy must route each thread to its own loop instead.
+        """
+        ws_client_module = SimpleNamespace(loop=object())
+        barrier = threading.Barrier(2)
+        outcomes: dict[str, str] = {}
+
+        class _Conn:
+            def __init__(self, owner: asyncio.AbstractEventLoop) -> None:
+                self._owner = owner
+
+            async def recv(self) -> bytes:
+                future = self._owner.create_future()
+                self._owner.call_soon(future.set_result, b"payload")
+                return await future
+
+        def _worker(name: str) -> None:
+            loop = asyncio.new_event_loop()
+            proxy = _install_thread_local_loop(ws_client_module, loop)
+            conn = _Conn(loop)
+            try:
+                barrier.wait(timeout=5)
+
+                async def _receive() -> bytes:
+                    return await conn.recv()
+
+                task = ws_client_module.loop.create_task(_receive())
+                outcomes[name] = ws_client_module.loop.run_until_complete(task).decode()
+            except Exception as exc:
+                outcomes[name] = repr(exc)
+            finally:
+                proxy.unbind(loop)
+                loop.close()
+
+        threads = [threading.Thread(target=_worker, args=(name,)) for name in ("a", "b")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert outcomes == {"a": "payload", "b": "payload"}
+
     @pytest.mark.asyncio
     async def test_stop_ws_client_refuses_to_clear_live_thread_without_force(self) -> None:
         ch = FeishuChannel(processor=_noop_processor, config=_make_config())
@@ -705,6 +943,16 @@ class TestFeishuChannelExtendedUnit:
 
         assert start_calls == []
         assert ch._ws_reconnecting_since is not None
+
+    def test_run_ws_thread_swallows_cancelled_error(self) -> None:
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        client = MagicMock()
+        client.start.side_effect = asyncio.CancelledError()
+        ch._ws_client = client
+
+        ch._run_ws_thread()
+
+        assert ch._ws_loop is None
 
     def test_init_preserves_custom_constraints(self) -> None:
         """Timeout/rate-limit constraints stay intact (display flags follow config)."""
@@ -765,3 +1013,371 @@ class TestFeishuChannelExtendedUnit:
 
         # Bot messages should be skipped
         assert len(enqueued) == 0
+
+
+def test_feishu_card_click_keeps_private_chat() -> None:
+    """A private chat id starts with oc_. The click must stay on that user."""
+    from octop_gateway.approval import ApprovalChoice, ApprovalPrompt, feishu_interactive_card
+    from octop_gateway.channels.feishu import _stamp_feishu_route
+
+    channel = FeishuChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    prompt = ApprovalPrompt(
+        "pend1",
+        "approval",
+        "需要确认这次操作",
+        "执行指令",
+        (ApprovalChoice("approve", "批准", "primary"),),
+        ack="已批准，继续执行…",
+    )
+    card = feishu_interactive_card(prompt)
+    subject = ChannelSubject(
+        subject_id="ou_user",
+        chat_type="p2p",
+        metadata={"chat_type": "p2p", "chat_id": "oc_private", "sender_id": "ou_user"},
+    )
+    _stamp_feishu_route(card, subject)
+    value = card["elements"][1]["actions"][0]["value"]
+    event = SimpleNamespace(
+        action=SimpleNamespace(value=value),
+        operator=SimpleNamespace(open_id="ou_user"),
+        context=SimpleNamespace(open_chat_id="oc_private"),
+    )
+    response = channel._on_card_action(SimpleNamespace(event=event))
+    assert queued[0]["chat_type"] == "p2p"
+    assert "thread_id" not in queued[0]
+    inbound = channel.parse_inbound(queued[0])
+    assert inbound.channel_subject is not None
+    assert inbound.channel_subject.subject_id == "ou_user"
+    assert "/approve pend1" in str(queued[0]["content"])
+    assert response is not None
+    assert response.toast.content == "已批准，继续执行…"
+    assert response.card.type == "raw"
+    assert all(element.get("tag") != "action" for element in response.card.data["elements"])
+    again = channel._on_card_action(SimpleNamespace(event=event))
+    assert len(queued) == 1
+    assert again.card.type == "raw"
+
+
+@pytest.mark.asyncio
+async def test_feishu_card_click_in_topic_replies_to_card_message_not_synthetic_id() -> None:
+    """Topic card clicks must reply to open_message_id, never to card:<req>:<choice>."""
+    from octop_gateway.approval import ApprovalChoice, ApprovalPrompt, feishu_interactive_card
+    from octop_gateway.channels.feishu import _stamp_feishu_route
+
+    channel = FeishuChannel(processor=_noop_processor, config=_make_config())
+    queued: list[dict[str, object]] = []
+    channel.set_enqueue_callback(queued.append)
+    prompt = ApprovalPrompt(
+        "pend-topic",
+        "approval",
+        "需要确认这次操作",
+        "执行指令",
+        (ApprovalChoice("approve", "批准", "primary"),),
+    )
+    card = feishu_interactive_card(prompt)
+    subject = ChannelSubject(
+        subject_id="omt_topic_1",
+        chat_type="group",
+        metadata={
+            "chat_type": "group",
+            "chat_id": "oc_group_1",
+            "sender_id": "ou_user",
+            "thread_id": "omt_topic_1",
+        },
+    )
+    _stamp_feishu_route(card, subject)
+    value = card["elements"][1]["actions"][0]["value"]
+    event = SimpleNamespace(
+        action=SimpleNamespace(value=value),
+        operator=SimpleNamespace(open_id="ou_user"),
+        context=SimpleNamespace(open_chat_id="oc_group_1", open_message_id="om_card_real"),
+    )
+    channel._on_card_action(SimpleNamespace(event=event))
+    inbound = channel.parse_inbound(queued[0])
+    assert inbound.channel_subject is not None
+    assert inbound.channel_subject.subject_id == "omt_topic_1"
+
+    reply_calls: list[str] = []
+
+    async def _fake_reply(message_id: str, *, msg_type: str, content: str) -> dict[str, int]:
+        del msg_type, content
+        reply_calls.append(message_id)
+        return {"code": 0}
+
+    channel._reply_message = _fake_reply  # type: ignore[method-assign]
+    await channel._send_text(inbound.channel_subject, "resumed answer")
+    assert reply_calls == ["om_card_real"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_streaming_card_updates_in_place_and_clears_typing_reaction() -> None:
+    """Feishu streams tool progress + deltas via one interactive card and removes Typing on exit."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.tool_start("bash", tool_hint_text="🔧 正在执行命令")
+        yield MessageEvent.delta("第一段内容\n\n")
+        await asyncio.sleep(0.12)
+        yield MessageEvent.delta("第二段内容")
+        yield MessageEvent.completed()
+
+    cfg = FeishuConfig(
+        app_id=_FEISHU_APP_ID,
+        app_secret=_FEISHU_APP_SECRET,
+        streaming_mode="card",
+        stream_update_interval=0.1,
+    )
+    channel = FeishuChannel(processor=_processor, config=cfg)
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
+
+    posts: list[tuple[str, dict[str, object]]] = []
+    puts: list[tuple[str, dict[str, object]]] = []
+    patches: list[tuple[str, dict[str, object]]] = []
+    deletes: list[str] = []
+
+    class _Resp:
+        def __init__(self, status: int, body: dict[str, object]) -> None:
+            self.status = status
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def text(self) -> str:
+            return json.dumps(self._body)
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            posts.append((url, json))
+            if "/reactions" in url:
+                return _Resp(200, {"code": 0, "data": {"reaction_id": "react_typing_1"}})
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp(200, {"code": 0, "data": {"card_id": "card_stream_1"}})
+            return _Resp(200, {"code": 0, "data": {"message_id": "om_stream_card_1"}})
+
+        def put(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            puts.append((url, json))
+            return _Resp(200, {"code": 0})
+
+        def patch(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            patches.append((url, json))
+            return _Resp(200, {"code": 0})
+
+        def delete(self, url: str, *, headers: dict[str, str] | None = None) -> _Resp:
+            del headers
+            deletes.append(url)
+            return _Resp(200, {"code": 0})
+
+    channel._http = _Http()  # type: ignore[assignment]
+    channel._typing_reactions["om_inbound_1"] = None
+    await channel._add_reaction("om_inbound_1", "Typing")
+
+    await channel.handle_inbound(
+        {
+            "message_id": "om_inbound_1",
+            "message_type": "text",
+            "content": '{"text":"检查状态"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_1", "sender_type": "user"},
+        }
+    )
+
+    created = [p for p in posts if p[0].rstrip("/").endswith("/cardkit/v1/cards")]
+    assert len(created) == 1
+    created_card = json.loads(str(created[0][1]["data"]))
+    assert created_card["schema"] == "2.0"
+    assert created_card["config"]["streaming_mode"] is True
+    answer_puts = [payload for url, payload in puts if url.endswith("/elements/answer/content")]
+    visible = json.dumps({"card": created_card, "puts": answer_puts}, ensure_ascii=False)
+    assert "🔧 正在执行命令" in visible
+
+    msg_posts = [p for p in posts if "/im/v1/messages?" in p[0]]
+    assert len(msg_posts) == 1
+    assert msg_posts[0][1]["msg_type"] == "interactive"
+    sent_card = json.loads(str(msg_posts[0][1]["content"]))
+    assert sent_card == {"type": "card", "data": {"card_id": "card_stream_1"}}
+
+    assert answer_puts
+    assert "第一段内容" in str(answer_puts[-1]["content"])
+    assert "第二段内容" in str(answer_puts[-1]["content"])
+    settings = [payload for url, payload in patches if url.endswith("/settings")]
+    assert len(settings) == 1
+    settings_config = json.loads(str(settings[0]["settings"]))["config"]
+    assert settings_config["streaming_mode"] is False
+    assert "第二段内容" in settings_config["summary"]["content"]
+    sequences = [int(payload["sequence"]) for _url, payload in puts]
+    sequences.append(int(settings[0]["sequence"]))
+    assert sequences == list(range(1, len(sequences) + 1))
+    assert any(url.endswith("/im/v1/messages/om_inbound_1/reactions/react_typing_1") for url in deletes)
+
+
+@pytest.mark.asyncio
+async def test_feishu_streaming_card_falls_back_to_post_when_card_create_fails() -> None:
+    """When interactive card creation is rejected, Feishu falls back to msg_type=post."""
+
+    async def _processor(_msg: InboundMessage):
+        yield MessageEvent.delta("兜底正文内容")
+        yield MessageEvent.completed()
+
+    channel = FeishuChannel(processor=_processor, config=_make_config())
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
+    sent_types: list[str] = []
+
+    class _Resp:
+        def __init__(self, body: dict[str, object]) -> None:
+            self.status = 200
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(
+            self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object] | None = None
+        ) -> _Resp:
+            del headers, json
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp({"code": 99991672, "msg": "cardkit disabled"})
+            return _Resp({"code": 0, "data": {"message_id": "om_fallback"}})
+
+    channel._http = _Http()  # type: ignore[assignment]
+
+    async def _fake_send(
+        *,
+        receive_id: str,
+        receive_id_type: str,
+        msg_type: str,
+        content: str,
+    ) -> dict[str, object]:
+        del receive_id, receive_id_type, content
+        sent_types.append(msg_type)
+        if msg_type == "interactive":
+            return {"code": 230099, "msg": "card disabled"}
+        return {"code": 0}
+
+    channel._send_message = _fake_send  # type: ignore[method-assign]
+    await channel.handle_inbound(
+        {
+            "message_id": "om_in_fallback",
+            "message_type": "text",
+            "content": '{"text":"hi"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_2", "sender_type": "user"},
+        }
+    )
+
+    assert sent_types == ["interactive", "post"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_first_card_is_the_answer_not_a_status_line() -> None:
+    """The first card carries the reply. A status sentence is not the message."""
+
+    async def _processor(_msg: InboundMessage):
+        await asyncio.sleep(0.05)
+        yield MessageEvent.delta("你好")
+        yield MessageEvent.completed()
+
+    cfg = FeishuConfig(
+        app_id=_FEISHU_APP_ID,
+        app_secret=_FEISHU_APP_SECRET,
+        streaming_mode="card",
+        stream_update_interval=0.1,
+    )
+    channel = FeishuChannel(processor=_processor, config=cfg)
+    channel._tenant_token = "tok"
+    channel._token_expires_at = time.time() + 3600
+
+    posts: list[tuple[str, dict[str, object]]] = []
+    patches: list[tuple[str, dict[str, object]]] = []
+
+    class _Resp:
+        def __init__(self, status: int, body: dict[str, object]) -> None:
+            self.status = status
+            self._body = body
+
+        async def json(self) -> dict[str, object]:
+            return self._body
+
+        async def text(self) -> str:
+            return json.dumps(self._body)
+
+        async def __aenter__(self) -> _Resp:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    class _Http:
+        closed = False
+
+        def post(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            posts.append((url, json))
+            if "/reactions" in url:
+                return _Resp(200, {"code": 0, "data": {"reaction_id": "react_typing_1"}})
+            if url.rstrip("/").endswith("/cardkit/v1/cards"):
+                return _Resp(200, {"code": 0, "data": {"card_id": "card_stream_1"}})
+            return _Resp(200, {"code": 0, "data": {"message_id": "om_stream_card_1"}})
+
+        def put(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del url, headers, json
+            return _Resp(200, {"code": 0})
+
+        def patch(self, url: str, *, headers: dict[str, str] | None = None, json: dict[str, object]) -> _Resp:
+            del headers
+            patches.append((url, json))
+            return _Resp(200, {"code": 0})
+
+        def delete(self, url: str, *, headers: dict[str, str] | None = None) -> _Resp:
+            del url, headers
+            return _Resp(200, {"code": 0})
+
+    channel._http = _Http()  # type: ignore[assignment]
+    await channel.handle_inbound(
+        {
+            "message_id": "om_inbound_wait",
+            "message_type": "text",
+            "content": '{"text":"在吗"}',
+            "chat_id": "oc_p2p",
+            "chat_type": "p2p",
+            "sender": {"sender_id": "ou_user_1", "sender_type": "user"},
+        }
+    )
+
+    created = [payload for url, payload in posts if url.rstrip("/").endswith("/cardkit/v1/cards")]
+    assert len(created) == 1
+    created_card = json.loads(str(created[0]["data"]))
+    created_blob = json.dumps(created_card, ensure_ascii=False)
+    assert "你好" in created_blob
+    assert "已完成" not in created_blob
+    assert "生成中" not in created_blob
+    settings = [payload for url, payload in patches if url.endswith("/settings")]
+    assert settings
+    summary = json.loads(str(settings[-1]["settings"]))["config"]["summary"]["content"]
+    assert summary == "你好"
+    assert any("/messages/om_inbound_wait/reactions" in url for url, _payload in posts)

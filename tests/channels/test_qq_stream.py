@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import time
+from itertools import pairwise
 from typing import Any
 
 import pytest
 
+from octop_gateway.channel import InboundReceipt
 from octop_gateway.channels.qq import QQChannel, QQConfig
 from octop_gateway.channels.qq.channel import (
     extract_think_blocks,
@@ -353,8 +355,8 @@ class TestQQChannelStream:
             for p in _stream_posts(http)
             if p["json"].get("input_state") == STREAM_GENERATING
         ]
-        assert generating[0].startswith("\n")
-        assert _stream_texts(http)[-1].startswith("\n")
+        assert generating
+        assert all(frame.strip() for frame in generating)
         assert _stream_texts(http)[-1].strip() == "Hello"
         assert _stream_posts(http)[-1]["json"]["input_state"] == STREAM_DONE
         assert {p["json"]["content_type"] for p in _stream_posts(http)} == {"markdown"}
@@ -394,8 +396,8 @@ class TestQQChannelStream:
         await asyncio.wait_for(started.wait(), timeout=1.0)
         release_hold.set()
         await task
-        assert _stream_texts(http)[-1].startswith("\n")
         assert _stream_texts(http)[-1].strip() == "Hello"
+        assert all(text.strip() for text in _stream_texts(http))
 
     @pytest.mark.asyncio
     async def test_group_does_not_use_stream_messages(self) -> None:
@@ -484,7 +486,8 @@ class TestQQChannelStream:
         ch._send_text = capture  # type: ignore[method-assign]
         await ch.handle_inbound(_c2c_payload())
         assert sent == ["Hello"]
-        assert any(str(p["json"].get("content_raw") or "") == "\n" for p in _stream_posts(http))
+        assert _stream_posts(http)
+        assert all(str(p["json"].get("content_raw") or "").strip() for p in _stream_posts(http))
 
     @pytest.mark.asyncio
     async def test_one_rate_slot_for_the_text_stream(self) -> None:
@@ -547,14 +550,62 @@ class TestQQChannelStream:
         ch = QQChannel(processor=processor, config=_config())
         http = _wire_http(ch)
         await ch.handle_inbound(_c2c_payload())
-        assert _stream_texts(http)[0].startswith("\n")
-        assert _stream_texts(http)[-1].startswith("\n")
+        assert _stream_texts(http)
+        assert all(text.strip() for text in _stream_texts(http))
         assert _stream_texts(http)[-1].strip() == "下面是新闻"
         assert all("Let me search" not in text for text in _stream_texts(http))
         assert not _static_texts(http)
 
     @pytest.mark.asyncio
-    async def test_hold_keepalive_reoffers_empty_prefix(self) -> None:
+    @pytest.mark.parametrize("in_flight", [False, True], ids=["accepted", "in-flight"])
+    async def test_answer_after_visible_tool_narration_is_not_repeated(self, in_flight: bool) -> None:
+        narration = "正在开票。\n\n"
+        answer_parts = ["## 开票完成\n\n", "### 抬头 / 主体\n\n", "- 主体：测试公司\n", "- 票种：普通发票\n"]
+        narration_started = asyncio.Event()
+        release_narration = asyncio.Event()
+
+        class _NarrationResp(_FakeResp):
+            async def text(self) -> str:
+                narration_started.set()
+                if in_flight:
+                    await release_narration.wait()
+                return await super().text()
+
+        class _NarrationSession(_FakeSession):
+            def post(self, url: str, **kwargs: Any) -> _FakeResp:
+                response = super().post(url, **kwargs)
+                if (kwargs.get("json") or {}).get("content_raw") == narration:
+                    return _NarrationResp()
+                return response
+
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.delta(narration)
+            await narration_started.wait()
+            yield MessageEvent.tool_start("invoice")
+            yield MessageEvent.tool_end("invoice")
+            for part in answer_parts:
+                yield MessageEvent.delta(part)
+                await asyncio.sleep(0)
+            release_narration.set()
+            yield MessageEvent.completed()
+
+        ch = QQChannel(processor=processor, config=_config())
+        http = _NarrationSession()
+        ch._http = http  # type: ignore[assignment]
+        ch._access_token = "fake_token"
+        ch._token_expires_at = time.time() + 3600
+        ch._token_refresh_at = time.time() + 3600
+        await asyncio.wait_for(ch.handle_inbound(_c2c_payload()), timeout=1.0)
+
+        texts = _stream_texts(http)
+        assert texts[-1] == narration + "".join(answer_parts)
+        assert all(text.count("## 开票完成") <= 1 for text in texts)
+        assert all(text.count("### 抬头 / 主体") <= 1 for text in texts)
+        assert all(current.startswith(previous) for previous, current in pairwise(texts))
+        assert not _static_texts(http)
+
+    @pytest.mark.asyncio
+    async def test_wait_shows_typing_instead_of_a_blank_bubble(self) -> None:
         async def processor(_msg: InboundMessage):
             await asyncio.sleep(0.12)
             yield MessageEvent.delta("下面是新闻")
@@ -563,14 +614,9 @@ class TestQQChannelStream:
         ch = QQChannel(processor=processor, config=_config(stream_hold_keepalive_s=0.04))
         http = _wire_http(ch)
         await ch.handle_inbound(_c2c_payload())
-        generating = [
-            str(p["json"].get("content_raw") or "")
-            for p in _stream_posts(http)
-            if p["json"].get("input_state") == STREAM_GENERATING
-        ]
-        assert generating[0].startswith("\n")
-        assert generating.count("\n") >= 2
-        assert _stream_texts(http)[-1].startswith("\n")
+        typing = [p for p in http.posts if (p.get("json") or {}).get("msg_type") == 6]
+        assert len(typing) >= 2
+        assert all(str(p["json"].get("content_raw") or "").strip() for p in _stream_posts(http))
         assert _stream_texts(http)[-1].strip() == "下面是新闻"
 
     @pytest.mark.asyncio
@@ -597,7 +643,8 @@ class TestQQChannelStream:
             if p["json"].get("input_state") == STREAM_GENERATING
         ]
         visible = [frame for frame in generating if frame.strip()]
-        assert generating[0].startswith("\n")
+        assert generating
+        assert all(frame.strip() for frame in generating)
         assert visible
         assert visible[0].strip() == "## 五"
         assert all("| 能力 |" not in frame or "| 意图路由 |" in frame for frame in generating)
@@ -613,6 +660,300 @@ class TestQQChannelStream:
         ch = QQChannel(processor=processor, config=_config())
         http = _wire_http(ch)
         await ch.handle_inbound(_c2c_payload())
-        assert _stream_texts(http)[-1].startswith("\n")
+        assert all(text.strip() for text in _stream_texts(http))
         assert _stream_texts(http)[-1].strip() == "下面是新闻"
         assert all("内部推理" not in text for text in _stream_texts(http))
+
+
+class TestStreamDoesNotRepeat:
+    @pytest.mark.asyncio
+    async def test_identical_prefix_is_replaced_not_repeated(self) -> None:
+        """A stable table prefix must not be posted again on every token."""
+
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.delta("导语。\n\n| 指数 | 收盘 |\n| --- | --- |\n| 上证 | 3888 |\n")
+            for _ in range(30):
+                yield MessageEvent.delta("深")
+                await asyncio.sleep(0)
+            yield MessageEvent.delta("证 | 13316 |\n")
+            for _ in range(20):
+                yield MessageEvent.delta("还")
+                await asyncio.sleep(0)
+            yield MessageEvent.completed()
+
+        ch = QQChannel(processor=processor, config=_config())
+        http = _wire_http(ch)
+        await ch.handle_inbound(_c2c_payload())
+
+        generating = [
+            str(p["json"].get("content_raw") or "")
+            for p in _stream_posts(http)
+            if p["json"].get("input_state") == STREAM_GENERATING and str(p["json"].get("content_raw") or "").strip()
+        ]
+        assert len(generating) == len(set(generating))
+        assert len(generating) <= 3
+        assert sum("深证 | 13316 |" not in frame for frame in generating) == 1
+        assert any("深证 | 13316 |" in frame for frame in generating)
+        linked = [p["json"] for p in _stream_posts(http) if p["json"].get("stream_msg_id")]
+        assert linked
+        assert {body["stream_msg_id"] for body in linked} == {"stream-1"}
+        assert _stream_posts(http)[-1]["json"]["input_state"] == STREAM_DONE
+        assert not _static_texts(http)
+
+    @pytest.mark.asyncio
+    async def test_nested_stream_id_stays_on_one_chain(self) -> None:
+        ch = QQChannel(processor=_delta_processor, config=_config())
+        http = _wire_http(ch)
+        http.body = '{"code":0,"data":{"id":99}}'
+        await ch.handle_inbound(_c2c_payload())
+        assert not _static_texts(http)
+        assert _stream_texts(http)[-1].strip() == "Hello"
+        assert _stream_posts(http)[-1]["json"]["stream_msg_id"] == "99"
+
+    @pytest.mark.asyncio
+    async def test_missing_stream_id_sends_the_answer_once(self) -> None:
+        sent: list[str] = []
+
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.delta("导语。\n\n| 指数 | 收盘 |\n| --- | --- |\n| 上证 | 3888 |\n")
+            for _ in range(25):
+                yield MessageEvent.delta("深证还在写")
+                await asyncio.sleep(0)
+            yield MessageEvent.completed()
+
+        ch = QQChannel(processor=processor, config=_config())
+        http = _wire_http(ch)
+        http.body = '{"code":0}'
+
+        async def capture(_subject: ChannelSubject, text: str) -> None:
+            sent.append(text)
+
+        ch._send_text = capture  # type: ignore[method-assign]
+        await ch.handle_inbound(_c2c_payload())
+
+        visible = [
+            str(p["json"].get("content_raw") or "")
+            for p in _stream_posts(http)
+            if str(p["json"].get("content_raw") or "").strip()
+        ]
+        assert len(visible) == 1
+        assert "上证 | 3888 |" in visible[0]
+        assert "深证还在写" not in visible[0]
+        assert all(p["json"].get("input_state") != STREAM_DONE for p in _stream_posts(http))
+        assert sent == ["导语。\n\n| 指数 | 收盘 |\n| --- | --- |\n| 上证 | 3888 |\n" + "深证还在写" * 25]
+
+
+class TestQQStreamDispatchProtection:
+    """Real QQChannel C2C streaming tests for per-dispatch InboundReceipt protection."""
+
+    @pytest.mark.asyncio
+    async def test_empty_text_filter_suppresses_stream_and_static_output(self) -> None:
+        ch = QQChannel(processor=_delta_processor, config=_config())
+        http = _wire_http(ch)
+
+        receipt = await ch.dispatch_inbound(
+            _c2c_payload(),
+            receipt=InboundReceipt(text_filter=lambda _text: ""),
+        )
+
+        assert _stream_posts(http) == []
+        assert _static_texts(http) == []
+        assert receipt.attempted is False
+        assert receipt.delivered is False
+
+    @pytest.mark.asyncio
+    async def test_raising_and_non_string_text_filter_fail_closed(self) -> None:
+        def raising_filter(_text: str) -> str:
+            raise RuntimeError("filter boom")
+
+        finish_calls: list[bool] = []
+        ch = QQChannel(processor=_delta_processor, config=_config())
+        http = _wire_http(ch)
+
+        receipt = await ch.dispatch_inbound(
+            _c2c_payload(),
+            receipt=InboundReceipt(
+                text_filter=raising_filter,
+                text_filter_finish=lambda: finish_calls.append(True) or "should not flush",
+            ),
+        )
+
+        assert _stream_posts(http) == []
+        assert _static_texts(http) == []
+        assert finish_calls == []
+        assert receipt.attempted is False
+        assert receipt.delivered is False
+
+        ch2 = QQChannel(processor=_delta_processor, config=_config())
+        http2 = _wire_http(ch2)
+        receipt2 = await ch2.dispatch_inbound(
+            _c2c_payload(),
+            receipt=InboundReceipt(text_filter=lambda _text: None),  # type: ignore[arg-type, return-value]
+        )
+        assert _stream_posts(http2) == []
+        assert _static_texts(http2) == []
+        assert receipt2.attempted is False
+        assert receipt2.delivered is False
+
+    @pytest.mark.asyncio
+    async def test_stateful_incremental_filter_sees_each_chunk_once_and_flushes_tail(self) -> None:
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.delta("alpha ")
+            await asyncio.sleep(0)
+            yield MessageEvent.delta("beta")
+            await asyncio.sleep(0)
+            yield MessageEvent.text("alpha beta gamma")
+            yield MessageEvent.completed()
+
+        seen_chunks: list[str] = []
+        finish_calls: list[bool] = []
+
+        def stateful_filter(chunk: str) -> str:
+            seen_chunks.append(chunk)
+            return chunk.upper()
+
+        def finish_filter() -> str:
+            finish_calls.append(True)
+            return " [END]"
+
+        ch = QQChannel(processor=processor, config=_config())
+        http = _wire_http(ch)
+
+        receipt = await ch.dispatch_inbound(
+            _c2c_payload(),
+            receipt=InboundReceipt(text_filter=stateful_filter, text_filter_finish=finish_filter),
+        )
+
+        assert seen_chunks == ["alpha ", "beta", " gamma"]
+        assert finish_calls == [True]
+        assert _stream_posts(http)
+        assert _stream_posts(http)[-1]["json"]["input_state"] == STREAM_DONE
+        assert _stream_texts(http)[-1].strip() == "ALPHA BETA GAMMA [END]"
+        assert _static_texts(http) == []
+        assert receipt.attempted is True
+        assert receipt.delivered is True
+
+    @pytest.mark.asyncio
+    async def test_suppress_thinking_hides_thinking_without_mutating_channel(self) -> None:
+        async def processor(_msg: InboundMessage):
+            yield MessageEvent.thinking_delta("secret step 1")
+            yield MessageEvent.thinking("secret step 2")
+            yield MessageEvent.delta("<think>inline secret</think>Visible answer.")
+            yield MessageEvent.completed()
+
+        ch = QQChannel(processor=processor, config=_config(show_thinking=True))
+        http = _wire_http(ch)
+
+        receipt = await ch.dispatch_inbound(
+            _c2c_payload(),
+            receipt=InboundReceipt(suppress_thinking=True),
+        )
+
+        assert _static_texts(http) == []
+        assert _stream_texts(http)[-1].strip() == "Visible answer."
+        assert all("secret" not in text for text in _stream_texts(http))
+        assert ch._constraints.show_thinking is True
+        assert receipt.delivered is True
+
+    @pytest.mark.asyncio
+    async def test_cancelled_stream_restores_persistent_settings_for_next_dispatch(self) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        call_index = 0
+
+        async def processor(_msg: InboundMessage):
+            nonlocal call_index
+            call_index += 1
+            if call_index == 1:
+                yield MessageEvent.thinking_delta("hidden during cancel")
+                yield MessageEvent.delta("first part\n\n")
+                started.set()
+                await release.wait()
+                yield MessageEvent.completed()
+            else:
+                yield MessageEvent.thinking("restored thought")
+                yield MessageEvent.delta("normal answer")
+                yield MessageEvent.completed()
+
+        ch = QQChannel(processor=processor, config=_config(show_thinking=True))
+        http = _wire_http(ch)
+
+        task = asyncio.create_task(
+            ch.dispatch_inbound(
+                _c2c_payload("msg1"),
+                receipt=InboundReceipt(suppress_thinking=True, text_filter=lambda _text: ""),
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert _stream_posts(http) == []
+        assert _static_texts(http) == []
+        assert ch._constraints.show_thinking is True
+
+        next_receipt = await ch.dispatch_inbound(_c2c_payload("msg2"))
+        assert any("restored thought" in text for text in _static_texts(http))
+        assert _stream_texts(http)[-1].strip() == "normal answer"
+        assert next_receipt.delivered is True
+
+    @pytest.mark.asyncio
+    async def test_c2c_approval_click_resumes_with_streaming(self) -> None:
+        """Clicking a QQ C2C approval button must keep msg_id so the resumed turn streams."""
+        from octop_gateway.approval import ApprovalChoice, ApprovalPrompt
+
+        turn = 0
+        queued: list[dict[str, Any]] = []
+
+        async def processor(msg: InboundMessage):
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                yield MessageEvent.delta("先检查一下。\n\n")
+                prompt = ApprovalPrompt(
+                    "pend-qq",
+                    "approval",
+                    "需要确认这次操作",
+                    "执行指令\ndf -h",
+                    (ApprovalChoice("approve", "批准", "primary"),),
+                )
+                saved = ChannelSubject(subject_id="user_open_1", chat_type="direct", metadata={})
+                await ch.request_approval(saved, prompt)
+                yield MessageEvent.completed()
+            else:
+                assert msg.text == "/approve pend-qq"
+                yield MessageEvent.delta("第一段结果。\n\n")
+                yield MessageEvent.delta("第二段结果。")
+                yield MessageEvent.completed()
+
+        ch = QQChannel(processor=processor, config=_config())
+        http = _wire_http(ch)
+        ch.set_enqueue_callback(queued.append)
+
+        async def _ack(_interaction_id: str, *, code: int = 0) -> None:
+            del code
+
+        ch._ack_interaction = _ack  # type: ignore[method-assign]
+
+        await ch.handle_inbound(_c2c_payload("请检查磁盘"))
+        card_posts = [p for p in http.posts if "keyboard" in p["json"]]
+        assert len(card_posts) == 1
+        button_data = card_posts[0]["json"]["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["data"]
+
+        before_resume = len(_stream_posts(http))
+        await ch._on_interaction(
+            {
+                "id": "inter-qq-1",
+                "scene": "c2c",
+                "user_openid": "user_open_1",
+                "data": {"resolved": {"button_data": button_data}},
+            }
+        )
+        assert len(queued) == 1
+        await ch.handle_inbound(queued[0])
+
+        resumed_streams = _stream_posts(http)[before_resume:]
+        assert resumed_streams
+        assert resumed_streams[-1]["json"]["msg_id"] == "msg_in_1"
+        assert "第二段结果。" in str(resumed_streams[-1]["json"]["content_raw"])
