@@ -11,7 +11,7 @@ No network calls — all tests are pure unit tests.
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -60,6 +60,44 @@ class TestWeComChannelUnit:
         """WeComConfig accepts custom ws_url."""
         config = WeComConfig(bot_id="b1", secret="s1", ws_url="wss://custom.example.com")
         assert config.ws_url == "wss://custom.example.com"
+
+    @pytest.mark.parametrize(
+        ("fields", "expected_url"),
+        [
+            pytest.param(
+                {"websocket_url": " wss://form.example.invalid/ws "},
+                "wss://form.example.invalid/ws",
+                id="saved-form-key",
+            ),
+            pytest.param(
+                {"ws_url": "wss://legacy.example.invalid/ws"},
+                "wss://legacy.example.invalid/ws",
+                id="existing-key",
+            ),
+            pytest.param(
+                {"ws_url": "wss://legacy.example.invalid/ws", "websocket_url": "wss://form.example.invalid/ws"},
+                "wss://legacy.example.invalid/ws",
+                id="canonical-key-wins",
+            ),
+            pytest.param({}, "", id="sdk-default"),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_start_uses_configured_ws_url(
+        self, monkeypatch: pytest.MonkeyPatch, fields: dict[str, str], expected_url: str
+    ) -> None:
+        ws_client = Mock(connect=AsyncMock(), disconnect=AsyncMock())
+        factory = Mock(return_value=ws_client)
+        monkeypatch.setattr("wecom_aibot_sdk.WSClient", factory)
+        config = WeComConfig.from_dict({"bot_id": "fixture", "secret": "fixture", **fields})
+        channel = WeComChannel(processor=_noop_processor, config=config)
+
+        try:
+            await channel.start()
+            assert factory.call_args.kwargs["ws_url"] == expected_url
+            ws_client.connect.assert_awaited_once()
+        finally:
+            await channel.stop()
 
     def test_channel_init(self) -> None:
         """WeComChannel accepts processor, config, constraints kwargs."""

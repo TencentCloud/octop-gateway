@@ -83,6 +83,10 @@ class WeComConfig(ChannelConfig):
     required_credentials = ("bot_id", "secret")
 
 
+# Octop's channel form stores the custom address as websocket_url.
+WeComConfig.field_aliases = {"websocket_url": "ws_url"}  # type: ignore[attr-defined]
+
+
 class WeComChannel(BaseChannel):
     """WeCom channel using wecom-aibot-sdk WebSocket.
 
