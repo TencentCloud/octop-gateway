@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 企业微信通道兼容配置表单保存的 `websocket_url`，使自定义 WebSocket 地址生效。
+
 ## [1.0.7] - 2026-12-09
 
 ### 新增
