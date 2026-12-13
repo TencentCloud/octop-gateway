@@ -202,10 +202,11 @@ def split_markdown_chunks(text: str, limit: int) -> list[str]:
     chunks: list[str] = []
     remaining = text
     open_fence: str | None = None
+    close_marker = ""
 
     while remaining:
         prefix = f"{open_fence}\n" if open_fence else ""
-        close_overhead = 4 if open_fence else 0
+        close_overhead = len(close_marker) + 1 if open_fence else 0
         budget = limit - len(prefix) - close_overhead
         if budget < 32:
             budget = max(16, limit - len(prefix))
@@ -226,15 +227,15 @@ def split_markdown_chunks(text: str, limit: int) -> list[str]:
         for line in chunk_body.splitlines():
             match = _FENCE_MARKER_RE.match(line.strip())
             if match:
-                marker = match.group(1)[:3]
+                marker = match.group(1)
                 if open_fence is None:
                     open_fence = line.strip()
-                elif open_fence.startswith(marker):
+                    close_marker = marker
+                elif marker.startswith(close_marker) and line.strip() == marker:
                     open_fence = None
 
         full_chunk = f"{prefix}{chunk_body}"
         if open_fence and remaining:
-            close_marker = "~~~" if open_fence.startswith("~") else "```"
             full_chunk = f"{full_chunk}\n{close_marker}"
         chunks.append(full_chunk)
 
