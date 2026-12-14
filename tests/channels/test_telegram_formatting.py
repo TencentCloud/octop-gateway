@@ -63,6 +63,14 @@ def test_long_link_attribute_degrades_to_text_without_markup() -> None:
     assert all("<a " not in fragment for fragment, _ in chunks)
 
 
+def test_link_preserves_parentheses_in_attachment_url() -> None:
+    url = "https://example.org/course/lesson_(rev2).pdf?a=1&b=2"
+    html = markdown_to_telegram_html(f"[Slides]({url}) ([notes](https://example.org/notes))")
+    root = ET.fromstring(f"<root>{html}</root>")
+    assert [link.attrib["href"] for link in root] == [url, "https://example.org/notes"]
+    _assert_chunks(html, "Slides (notes)")
+
+
 def test_link_attributes_escape_quotes_and_ampersands() -> None:
     html = markdown_to_telegram_html('[label](https://example.com/?a=1&b="quoted")')
     root = ET.fromstring(f"<root>{html}</root>")
