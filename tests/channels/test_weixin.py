@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -363,6 +364,33 @@ class TestWeixinChannelUnit:
         assert send_kwargs["items"][0]["type"] == 4
         assert send_kwargs["items"][0]["file_item"]["file_name"] == "paper.pdf"
         ch._send_text.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_decrypted_image_type_does_not_depend_on_system_mime_database(self, tmp_path: Path) -> None:
+        """Keep WebP metadata even when the OS cannot map its filename extension."""
+        from octop_gateway.models import ImageContent
+
+        channel = WeixinChannel(processor=_noop_processor, config=_make_config())
+        backend = FileSystemMediaBackend(tmp_path)
+        channel.set_media_backend(backend)
+        channel._ensure_http = AsyncMock(return_value=object())  # type: ignore[method-assign]
+        data = b"RIFF1234WEBPpayload"
+        message = channel.parse_inbound(
+            {
+                "_account_id": "acc_001",
+                "from_user_id": "sender",
+                "item_list": [{"type": 2, "image_item": {"media": {"encrypt_query_param": "ref"}}}],
+            }
+        )
+        with (
+            patch("octop_gateway.channels.weixin.media.download_and_decrypt", return_value=data),
+            patch("octop_gateway.channels.weixin.channel.mimetypes.guess_type", return_value=(None, None)),
+        ):
+            await channel._resolve_inbound_media(message)
+        image = next(part for part in message.content if isinstance(part, ImageContent))
+        assert image.mime_type == "image/webp"
+        assert image.local_path and image.local_path.endswith(".webp")
+        assert await backend.read(image.local_path) == data
 
     @pytest.mark.asyncio
     async def test_resolve_inbound_encrypted_file_persists_to_backend(self, tmp_path) -> None:

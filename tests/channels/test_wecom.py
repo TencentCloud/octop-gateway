@@ -11,6 +11,7 @@ No network calls — all tests are pure unit tests.
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -295,6 +296,27 @@ class TestWeComChannelUnit:
         assert media.mime_type == "application/pdf"
         assert media.local_path is not None
         assert backend.saved[media.local_path] == b"%PDF-decrypted"
+
+    async def test_decrypted_image_uses_bytes_before_sdk_filename(self, tmp_path: Path) -> None:
+        """Use the same byte signatures for SDK downloads as for regular HTTP downloads."""
+        from octop_gateway.media import FileSystemMediaBackend
+
+        channel = WeComChannel(processor=_noop_processor, config=_make_config())
+        backend = FileSystemMediaBackend(tmp_path)
+        channel.set_media_backend(backend)
+        data = b"RIFF1234WEBPpayload"
+        channel._ws_client = AsyncMock()
+        channel._ws_client.download_file.return_value = {"buffer": data, "filename": "wrong.png"}
+        url = "https://example.com/encrypted"
+        message = channel.parse_inbound(
+            {"msgtype": "image", "image": {"url": url, "aeskey": "key"}, "from": {"userid": "user"}}
+        )
+        await channel._persist_media(message)
+        channel._ws_client.download_file.assert_awaited_once_with(url, "key")
+        image = next(part for part in message.content if isinstance(part, ImageContent))
+        assert image.mime_type == "image/webp"
+        assert image.local_path and image.local_path.endswith(".webp")
+        assert await backend.read(image.local_path) == data
 
     def test_parse_inbound_empty_payload(self) -> None:
         """Empty dict produces InboundMessage with empty TextContent fallback."""

@@ -27,6 +27,7 @@ from octop_gateway.channels.weixin.text import split_weixin_text
 from octop_gateway.channels.weixin.types import GetUpdatesResponse, WeixinAPIError, WeixinMessage
 from octop_gateway.constraints import ChannelConstraints
 from octop_gateway.format_tables import convert_tables_to_plain
+from octop_gateway.media import sniff_image_mime
 from octop_gateway.models import (
     ChannelSubject,
     ContentPart,
@@ -880,7 +881,14 @@ class WeixinChannel(BaseChannel):
                 continue
 
             filename = self._inbound_filename(part, info, data, index)
-            mime = getattr(part, "mime_type", None) or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            # The system MIME database may not know the detected image extension.
+            detected = sniff_image_mime(data) if isinstance(part, ImageContent) else None
+            mime = (
+                detected
+                or getattr(part, "mime_type", None)
+                or mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
             part.mime_type = mime  # type: ignore[union-attr]
             part.size = len(data)  # type: ignore[union-attr]
             if isinstance(part, FileContent) and not part.filename:
