@@ -243,3 +243,17 @@ class TestDebouncer:
         await debouncer.add("k2", "b")
 
         assert set(debouncer.pending_keys) == {"k1", "k2"}
+
+
+def test_split_markdown_chunks_balances_code_fences() -> None:
+    from octop_gateway.utils import split_markdown_chunks
+
+    body = "Intro paragraph\n\n```python\n" + "\n".join(f"line_{i} = {i}" for i in range(40)) + "\n```\n\nDone."
+    chunks = split_markdown_chunks(body, 180)
+    assert len(chunks) >= 3
+    for chunk in chunks:
+        assert len(chunk) <= 180
+        assert chunk.count("```") % 2 == 0
+    assert "Intro paragraph" in chunks[0]
+    assert chunks[1].startswith("```python\n")
+    assert chunks[-1].endswith("Done.")

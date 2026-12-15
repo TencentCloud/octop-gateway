@@ -74,9 +74,18 @@ _SESSION_PAUSE_S = 300.0
 # Typing indicator status values. status=2 clears the WeChat "thinking" light.
 _TYPING_START = 1
 _TYPING_STOP = 2
-# How long to wait for the thinking light before sending one placeholder bubble.
+# A slow first token (long history) never reaches WeChat unless some visible
+# message goes out first. The typing light does not count. Send a canned line
+# inside this window, then at most one more, and keep a gap so the follow-up
+# answer is not rejected as too frequent.
 _PLACEHOLDER_WAIT_S = 4.0
-_PLACEHOLDER_TEXT = "⏳ 思考中..."
+_PLACEHOLDER_GAP_S = 15.0
+_PLACEHOLDER_MAX = 2
+_MIN_SEND_GAP_S = 1.5
+_PLACEHOLDER_TEXTS = (
+    "⏳ 思考中...",
+    "🤔 还在处理...",
+)
 _TYPING_KEEPALIVE_S = 5.0
 # Thinking-light calls must not hold up the answer. The shared client timeout
 # is 45s; this cap only applies to getconfig / sendtyping.
@@ -172,6 +181,7 @@ class _WeixinTurn:
     content_enqueued: bool = False
     typing_stopped: bool = False
     closed: bool = False
+    placeholder_gap_until: float = 0.0
     typing_task: asyncio.Task[None] | None = None
     placeholder_task: asyncio.Task[None] | None = None
 
@@ -211,9 +221,8 @@ class WeixinChannel(BaseChannel):
         self._send_locks: dict[str, asyncio.Lock] = {}
         self._turns: dict[str, _WeixinTurn] = {}
         self._context_token_listener: ContextTokenListener | None = None
-        # iLink has no 5-second passive-reply window. A placeholder sent on a
-        # side task races the real answer and shows up after it. Thinking is
-        # sendtyping; the fallback bubble is owned by this channel.
+        # The base timeout guard would race this channel's own canned line.
+        # The visible hold-open message is sent by _placeholder_after.
         self._constraints.reply_timeout = 0
         self._constraints.timeout_strategy = "none"
         self._constraints.typing_keepalive_interval = 0
@@ -232,7 +241,7 @@ class WeixinChannel(BaseChannel):
             typing_keepalive_interval=0,
             show_thinking=False,
             show_tool_hints=False,
-            placeholder_texts=[_PLACEHOLDER_TEXT],
+            placeholder_texts=list(_PLACEHOLDER_TEXTS),
         )
 
     async def start(self) -> None:
@@ -326,17 +335,40 @@ class WeixinChannel(BaseChannel):
             self._turns.pop(user_id, None)
 
     async def _placeholder_after(self, subject: ChannelSubject, user_id: str, turn: _WeixinTurn) -> None:
-        """One bubble, only if the thinking light never came on and nothing was sent."""
-        try:
-            await asyncio.sleep(_PLACEHOLDER_WAIT_S)
-        except asyncio.CancelledError:
-            return
-        async with self._send_lock(user_id):
-            if turn.closed or turn.typing_ok or turn.content_enqueued:
+        """Canned lines while the real answer is still pending.
+
+        The typing light is not a reply. Without a message inside the first
+        window, a slow turn (long history, late first token) is dropped.
+        """
+        sent = 0
+        wait = _PLACEHOLDER_WAIT_S
+        while sent < _PLACEHOLDER_MAX and not turn.closed:
+            try:
+                await asyncio.sleep(wait)
+            except asyncio.CancelledError:
                 return
-            turn.content_enqueued = True
-            await self._stop_typing(subject, turn)
-            await self._dispatch_text(subject, _PLACEHOLDER_TEXT, prepaid_first=False)
+            async with self._send_lock(user_id):
+                if turn.closed or turn.content_enqueued:
+                    return
+                await self._stop_typing(subject, turn)
+                await self._dispatch_text(
+                    subject,
+                    _PLACEHOLDER_TEXTS[sent % len(_PLACEHOLDER_TEXTS)],
+                    prepaid_first=sent == 0,
+                )
+                turn.placeholder_gap_until = time.monotonic() + _MIN_SEND_GAP_S
+            sent += 1
+            wait = _PLACEHOLDER_GAP_S
+
+    async def _pause_after_placeholder(self, user_id: str) -> None:
+        """Keep the real answer off the heels of a canned line."""
+        turn = self._turns.get(user_id)
+        if turn is None:
+            return
+        delay = turn.placeholder_gap_until - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+        turn.placeholder_gap_until = 0.0
 
     async def _mark_content(self, user_id: str, subject: ChannelSubject) -> None:
         turn = self._turns.get(user_id)
@@ -358,6 +390,7 @@ class WeixinChannel(BaseChannel):
         user_id = self._user_key(subject)
         async with self._send_lock(user_id or "_"):
             await self._mark_content(user_id, subject)
+            await self._pause_after_placeholder(user_id)
             await self._dispatch_text(subject, text, prepaid_first=True)
 
     async def _dispatch_text(self, subject: ChannelSubject, text: str, *, prepaid_first: bool) -> None:

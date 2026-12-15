@@ -897,3 +897,63 @@ class TestQQStreamDispatchProtection:
         assert any("restored thought" in text for text in _static_texts(http))
         assert _stream_texts(http)[-1].strip() == "normal answer"
         assert next_receipt.delivered is True
+
+    @pytest.mark.asyncio
+    async def test_c2c_approval_click_resumes_with_streaming(self) -> None:
+        """Clicking a QQ C2C approval button must keep msg_id so the resumed turn streams."""
+        from octop_gateway.approval import ApprovalChoice, ApprovalPrompt
+
+        turn = 0
+        queued: list[dict[str, Any]] = []
+
+        async def processor(msg: InboundMessage):
+            nonlocal turn
+            turn += 1
+            if turn == 1:
+                yield MessageEvent.delta("先检查一下。\n\n")
+                prompt = ApprovalPrompt(
+                    "pend-qq",
+                    "approval",
+                    "需要确认这次操作",
+                    "执行指令\ndf -h",
+                    (ApprovalChoice("approve", "批准", "primary"),),
+                )
+                saved = ChannelSubject(subject_id="user_open_1", chat_type="direct", metadata={})
+                await ch.request_approval(saved, prompt)
+                yield MessageEvent.completed()
+            else:
+                assert msg.text == "/approve pend-qq"
+                yield MessageEvent.delta("第一段结果。\n\n")
+                yield MessageEvent.delta("第二段结果。")
+                yield MessageEvent.completed()
+
+        ch = QQChannel(processor=processor, config=_config())
+        http = _wire_http(ch)
+        ch.set_enqueue_callback(queued.append)
+
+        async def _ack(_interaction_id: str, *, code: int = 0) -> None:
+            del code
+
+        ch._ack_interaction = _ack  # type: ignore[method-assign]
+
+        await ch.handle_inbound(_c2c_payload("请检查磁盘"))
+        card_posts = [p for p in http.posts if "keyboard" in p["json"]]
+        assert len(card_posts) == 1
+        button_data = card_posts[0]["json"]["keyboard"]["content"]["rows"][0]["buttons"][0]["action"]["data"]
+
+        before_resume = len(_stream_posts(http))
+        await ch._on_interaction(
+            {
+                "id": "inter-qq-1",
+                "scene": "c2c",
+                "user_openid": "user_open_1",
+                "data": {"resolved": {"button_data": button_data}},
+            }
+        )
+        assert len(queued) == 1
+        await ch.handle_inbound(queued[0])
+
+        resumed_streams = _stream_posts(http)[before_resume:]
+        assert resumed_streams
+        assert resumed_streams[-1]["json"]["msg_id"] == "msg_in_1"
+        assert "第二段结果。" in str(resumed_streams[-1]["json"]["content_raw"])

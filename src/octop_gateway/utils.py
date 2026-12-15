@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -186,3 +187,55 @@ class Debouncer:
     def pending_keys(self) -> list[str]:
         """Return list of keys with pending items."""
         return [k for k, v in self._buffers.items() if v]
+
+
+_FENCE_MARKER_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def split_markdown_chunks(text: str, limit: int) -> list[str]:
+    """Split *text* into chunks up to *limit* chars while balancing code fences."""
+    if not text:
+        return []
+    if limit <= 0 or len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    open_fence: str | None = None
+
+    while remaining:
+        prefix = f"{open_fence}\n" if open_fence else ""
+        close_overhead = 4 if open_fence else 0
+        budget = limit - len(prefix) - close_overhead
+        if budget < 32:
+            budget = max(16, limit - len(prefix))
+
+        if len(remaining) <= limit - len(prefix):
+            chunk_body = remaining
+            remaining = ""
+        else:
+            window = remaining[:budget]
+            cut = window.rfind("\n")
+            if cut < budget // 3:
+                cut = window.rfind(" ")
+            if cut <= 0:
+                cut = budget
+            chunk_body = remaining[:cut]
+            remaining = remaining[cut:].lstrip("\n")
+
+        for line in chunk_body.splitlines():
+            match = _FENCE_MARKER_RE.match(line.strip())
+            if match:
+                marker = match.group(1)[:3]
+                if open_fence is None:
+                    open_fence = line.strip()
+                elif open_fence.startswith(marker):
+                    open_fence = None
+
+        full_chunk = f"{prefix}{chunk_body}"
+        if open_fence and remaining:
+            close_marker = "~~~" if open_fence.startswith("~") else "```"
+            full_chunk = f"{full_chunk}\n{close_marker}"
+        chunks.append(full_chunk)
+
+    return chunks
