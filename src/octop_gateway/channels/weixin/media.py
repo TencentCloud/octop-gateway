@@ -22,6 +22,9 @@ import aiohttp
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.padding import PKCS7
 
+from octop_gateway.channel import _mime_to_ext
+from octop_gateway.media import sniff_image_mime
+
 logger = logging.getLogger(__name__)
 
 CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
@@ -30,10 +33,6 @@ _AES_BLOCK_BITS = 128
 _MAX_DOWNLOAD_SIZE = 100 * 1024 * 1024
 
 _MAGIC_TABLE: list[tuple[bytes, str]] = [
-    (b"\x89PNG\r\n\x1a\n", ".png"),
-    (b"\xff\xd8\xff", ".jpg"),
-    (b"GIF87a", ".gif"),
-    (b"GIF89a", ".gif"),
     (b"%PDF", ".pdf"),
     (b"PK\x03\x04", ".zip"),
     (b"\x1aE\xdf\xa3", ".webm"),
@@ -73,13 +72,13 @@ def encrypted_size(raw_size: int) -> int:
 
 
 def detect_extension(data: bytes) -> str:
+    if image_mime := sniff_image_mime(data):
+        return _mime_to_ext(image_mime)
     header = data[:32] if len(data) >= 32 else data
     for magic, ext in _MAGIC_TABLE:
         if header.startswith(magic):
             return ext
     if len(data) >= 12:
-        if header.startswith(b"RIFF") and data[8:12] == b"WEBP":
-            return ".webp"
         if header.startswith(b"RIFF") and data[8:12] == b"WAVE":
             return ".wav"
         if b"ftyp" in data[:12]:

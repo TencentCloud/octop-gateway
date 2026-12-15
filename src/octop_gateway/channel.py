@@ -16,7 +16,7 @@ import mimetypes
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Self
@@ -32,7 +32,7 @@ from octop_gateway.constraints import (
     tool_hint_message,
 )
 from octop_gateway.group_context import GroupContextConfig, GroupContextManager
-from octop_gateway.media import MediaBackend
+from octop_gateway.media import MediaBackend, sniff_image_mime
 from octop_gateway.models import (
     AudioContent,
     ChannelSubject,
@@ -252,6 +252,28 @@ def _guess_content_type(url_or_path: str) -> str:
     path = urlparse(url_or_path).path or url_or_path
     mime, _ = mimetypes.guess_type(path)
     return mime or "application/octet-stream"
+
+
+def _inbound_parts(message: InboundMessage) -> Iterator[ContentPart]:
+    """Visit the current turn and platform-supplied group context in storage order."""
+    yield from message.content
+    if message.group_context is not None:
+        for item in message.group_context.messages:
+            yield from item.content
+
+
+def _normalize_inline_images(message: InboundMessage) -> None:
+    """Check inline images even when the channel has no storage backend."""
+    for part in _inbound_parts(message):
+        if not isinstance(part, ImageContent) or not part.data or part.local_path:
+            continue
+        try:
+            # Sixteen base64 characters cover the longest signature (12 bytes).
+            header = base64.b64decode(part.data[:16], validate=True)
+        except (binascii.Error, ValueError):
+            # Preserve the original metadata and leave payload validation to the consumer.
+            continue
+        part.mime_type = sniff_image_mime(header) or part.mime_type
 
 
 class BaseChannel(ABC):
@@ -720,15 +742,8 @@ class BaseChannel(ABC):
 
         ts = int(time.time())
 
-        content_groups = [message.content]
-        if message.group_context is not None:
-            content_groups.extend(item.content for item in message.group_context.messages)
-
-        index = 0
-        for parts in content_groups:
-            for part in parts:
-                await self._persist_media_part(part, index, ts)
-                index += 1
+        for index, part in enumerate(_inbound_parts(message)):
+            await self._persist_media_part(part, index, ts)
 
     async def _persist_media_part(self, part: ContentPart, index: int, timestamp: int) -> None:
         """Persist one inbound media part, including platform group context."""
@@ -752,26 +767,29 @@ class BaseChannel(ABC):
             return
 
         try:
-            # Image downloaders may identify the actual format from file bytes.
-            # Resolve the storage extension only after applying that information.
             if isinstance(part, ImageContent) and mime.startswith("image/"):
                 part.mime_type = mime
             else:
                 part.mime_type = part.mime_type or mime
-            filename = self._resolve_media_filename(part, index, timestamp)
-            key = f"{self.channel_type}/{self._channel_id}/{filename}"
-            await self._media_backend.save(data, key)
-            part.local_path = key
-            part.size = len(data)
-            logger.info(
-                "Media persisted: %s (%d bytes) -> key=%s",
-                type(part).__name__,
-                len(data),
-                key,
-            )
+            await self._save_inbound_media(part, data, index, timestamp)
         except Exception:  # pylint: disable=broad-except
             # Remote fetchers and MediaBackend implementations are host-provided.
             logger.warning("Failed to persist media: url=%s", url[:100], exc_info=True)
+
+    async def _save_inbound_media(
+        self, part: ImageContent | VideoContent | AudioContent | FileContent, data: bytes, index: int, timestamp: int
+    ) -> None:
+        """Resolve image metadata from downloaded or decrypted bytes before naming the file."""
+        if self._media_backend is None:
+            return
+        if isinstance(part, ImageContent):
+            part.mime_type = sniff_image_mime(data) or part.mime_type
+        filename = self._resolve_media_filename(part, index, timestamp)
+        key = f"{self.channel_type}/{self._channel_id}/{filename}"
+        await self._media_backend.save(data, key)
+        part.local_path = key
+        part.size = len(data)
+        logger.info("Media persisted: %s (%d bytes) -> key=%s", type(part).__name__, len(data), key)
 
     @staticmethod
     def _safe_media_filename(filename: str, fallback: str = "attachment") -> str:
@@ -966,6 +984,7 @@ class BaseChannel(ABC):
         # policy.  A non-triggering group message is intentionally observed but
         # never enters the agent's durable conversation thread.
         self._track_subject(message)
+        _normalize_inline_images(message)
         # Persist media before a passive group message is reduced into the
         # short-lived context buffer. The manager avoids downloads for messages
         # that mention-only/history-none policies will discard.

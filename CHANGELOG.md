@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 修复
+
+- 多渠道接收图片时，按文件头识别 JPEG、PNG、GIF 和 WebP，纠正错误的图片类型和保存后缀，避免通用二进制类型导致模型拒绝图片。
+
 ## [1.0.7] - 2026-12-09
 
 ### 新增

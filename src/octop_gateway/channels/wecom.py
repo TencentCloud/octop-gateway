@@ -570,17 +570,7 @@ class WeComChannel(BaseChannel):
                     data, mime = await self.fetch_remote_media(url)
                     part.mime_type = part.mime_type or mime
 
-                filename = self._resolve_media_filename(part, index, timestamp)
-                key = f"{self.channel_type}/{self._channel_id}/{filename}"
-                await self._media_backend.save(data, key)
-                part.local_path = key
-                part.size = len(data)
-                logger.info(
-                    "WeCom media decrypted and persisted: %s (%d bytes) -> key=%s",
-                    type(part).__name__,
-                    len(data),
-                    key,
-                )
+                await self._save_inbound_media(part, data, index, timestamp)
             except Exception:  # pylint: disable=broad-except
                 # Decryption and host-provided storage are a fail-soft media boundary.
                 logger.warning(
