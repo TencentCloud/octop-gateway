@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,9 @@ from octop_gateway.media import FileSystemMediaBackend
 from octop_gateway.models import (
     ChannelSubject,
     ContentPart,
+    FileContent,
+    GroupContext,
+    GroupContextMessage,
     ImageContent,
     InboundMessage,
     MessageEvent,
@@ -48,6 +52,96 @@ class _TestChannel(BaseChannel):
 
     def parse_inbound(self, raw_payload: Any) -> InboundMessage:
         return raw_payload
+
+
+async def _noop(msg: InboundMessage) -> AsyncIterator[MessageEvent]:
+    yield MessageEvent.completed()
+
+
+@pytest.mark.parametrize(
+    "data,declared,downloaded,expected,extension",
+    [
+        (b"\xff\xd8\xff\xe1jpeg", "application/octet-stream", "application/octet-stream", "image/jpeg", ".jpg"),
+        (b"\x89PNG\r\n\x1a\npng", "image/jpeg", "image/jpeg", "image/png", ".png"),
+        (b"GIF87a...", None, "", "image/gif", ".gif"),
+        (b"GIF89a...", "image/png", "APPLICATION/OCTET-STREAM; charset=binary", "image/gif", ".gif"),
+        (b"RIFF1234WEBP...", None, "image/png", "image/webp", ".webp"),
+        (b"RIFF1234WAVE", "image/jpeg", "application/octet-stream", "image/jpeg", ".jpg"),
+        (b"\xff\xd8", "image/png", "image/gif", "image/gif", ".gif"),
+    ],
+)
+async def test_inbound_image_type_before_storage(
+    tmp_path: Path, data: bytes, declared: str | None, downloaded: str, expected: str, extension: str
+) -> None:
+    """A recognized signature wins, otherwise retain the existing channel fallback."""
+    backend = FileSystemMediaBackend(tmp_path)
+    channel = _TestChannel(_noop)
+    channel.set_media_backend(backend)
+    image = ImageContent(url="https://cdn.example.com/photo.png", mime_type=declared)
+    message = InboundMessage(channel_id=channel.channel_id, content=[image])
+
+    with patch.object(channel, "fetch_remote_media", return_value=(data, downloaded)) as fetch:
+        await channel._persist_media(message)
+        await channel._persist_media(message)
+
+    fetch.assert_awaited_once_with(image.url)
+    assert image.mime_type == expected
+    assert image.local_path and image.local_path.endswith(extension)
+    assert image.size == len(data)
+    assert await backend.read(image.local_path) == data
+
+
+async def test_group_image_is_corrected_without_reclassifying_file(tmp_path: Path) -> None:
+    """Identical bytes in an ordinary file must keep their original metadata."""
+    channel = _TestChannel(_noop)
+    channel.set_media_backend(FileSystemMediaBackend(tmp_path))
+    mime = "application/octet-stream"
+    file = FileContent(url="https://cdn.example.com/file", mime_type=mime, filename="file.bin")
+    image = ImageContent(url="https://cdn.example.com/image", mime_type=mime)
+    message = InboundMessage(
+        channel_id=channel.channel_id,
+        content=[file],
+        group_context=GroupContext(
+            conversation_id="group",
+            visibility="all",
+            activation="mention",
+            messages=[GroupContextMessage(sender_id="member", text="", content=[image])],
+        ),
+    )
+    with patch.object(channel, "fetch_remote_media", return_value=(b"\xff\xd8\xff\xe1jpeg", mime)):
+        await channel._persist_media(message)
+    assert image.mime_type == "image/jpeg"
+    assert image.local_path and image.local_path.endswith(".jpg")
+    assert file.mime_type == mime
+    assert file.local_path and file.local_path.endswith("file.bin")
+
+
+@pytest.mark.parametrize(
+    "data,expected", [(base64.b64encode(b"RIFF1234WEBPpayload").decode(), "image/webp"), ("bad!", "image/png")]
+)
+async def test_inline_image_without_backend_does_not_require_download(data: str, expected: str) -> None:
+    """Normalize inline data in both the current message and attached group context."""
+    channel = _TestChannel(_noop)
+    image = ImageContent(data=data, mime_type="image/png")
+    previous = image.model_copy()
+    message = InboundMessage(
+        channel_id=channel.channel_id,
+        content=[image],
+        channel_subject=ChannelSubject(subject_id="u"),
+        group_context=GroupContext(
+            conversation_id="group",
+            visibility="all",
+            activation="mention",
+            messages=[GroupContextMessage(sender_id="member", text="", content=[previous])],
+        ),
+    )
+    with patch.object(channel, "fetch_remote_media") as fetch:
+        prepared = await channel._prepare_inbound(message)
+    fetch.assert_not_called()
+    assert prepared is not None
+    assert image.mime_type == previous.mime_type == expected
+    assert image.data == data
+    assert image.local_path is None
 
 
 class TestMediaPipelineIntegration:
