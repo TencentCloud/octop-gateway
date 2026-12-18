@@ -16,6 +16,7 @@ import asyncio
 import base64
 import json
 import os
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -1666,6 +1667,35 @@ class TestQQMediaFetchIntegrity:
                 return None
 
         return _Resp()
+
+    @pytest.mark.asyncio
+    async def test_c2c_generic_image_uses_downloaded_jpeg_signature(self, tmp_path: Path) -> None:
+        """A misleading QQ filename must not turn JPEG bytes into a PNG reference."""
+        from octop_gateway.media import FileSystemMediaBackend
+
+        channel = QQChannel(processor=_noop_processor, config=_make_config())
+        backend = FileSystemMediaBackend(tmp_path)
+        channel.set_media_backend(backend)
+        data = b"\xff\xd8\xff\xe1jpeg"
+        mime = "application/octet-stream"
+        calls = self._setup_http(channel, [self._resp(body=data, content_type=mime)])
+        url = "https://cdn.qq.com/attachment"
+        prepared = await channel._prepare_inbound(
+            {
+                "t": "C2C_MESSAGE_CREATE",
+                "d": {
+                    "id": "image",
+                    "author": {"user_openid": "sender"},
+                    "attachments": [{"url": url, "filename": "photo.png", "content_type": mime}],
+                },
+            }
+        )
+        assert prepared is not None
+        image = next(part for part in prepared[0].content if isinstance(part, ImageContent))
+        assert calls == [url]
+        assert image.mime_type == "image/jpeg"
+        assert image.local_path and image.local_path.endswith(".jpg")
+        assert await backend.read(image.local_path) == data
 
     @pytest.mark.asyncio
     async def test_fetch_remote_media_retries_truncated_payload_and_succeeds(

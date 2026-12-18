@@ -33,7 +33,14 @@ from octop_gateway.models import (
     TextContent,
 )
 from octop_gateway.push_routing import alias_subject_fields
-from octop_gateway.utils import close_event_stream, extract_media, extract_text, split_markdown_chunks
+from octop_gateway.utils import (
+    close_event_stream,
+    extract_media,
+    extract_text,
+    split_markdown_chunks,
+    strip_at_mention,
+    strip_at_mention_from_parts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +86,8 @@ class DingTalkConfig(ChannelConfig):
         approval_card_template_id: Optional DingTalk interactive card template ID
             for native approval button callbacks.
         stream_update_interval: Minimum seconds between streaming updates.
+        bot_name: Optional bot display name for exact ``@mention`` stripping in
+            group chats. When omitted, group messages strip the leading ``@token``.
     """
 
     app_key: str = ""
@@ -88,6 +97,7 @@ class DingTalkConfig(ChannelConfig):
     ai_card_template_id: str = _DEFAULT_AI_CARD_TEMPLATE_ID
     approval_card_template_id: str = ""
     stream_update_interval: float = 0.4
+    bot_name: str = ""
 
     @property
     def effective_robot_code(self) -> str:
@@ -571,7 +581,13 @@ class DingTalkChannel(BaseChannel):
         from octop_gateway.approval import ApprovalPrompt, dingtalk_card_params
 
         template_id = (self._config.approval_card_template_id or "").strip()
-        if not template_id or not isinstance(prompt, ApprovalPrompt) or not prompt.choices:
+        if (
+            not template_id
+            or not isinstance(prompt, ApprovalPrompt)
+            or not prompt.choices
+            or prompt.multi_select
+            or len(prompt.choices) > 6
+        ):
             return None
         meta = subject.metadata or {}
         is_group = subject.chat_type == "group" or str(meta.get("conversation_type", "1")) == "2"
@@ -635,7 +651,7 @@ class DingTalkChannel(BaseChannel):
 
     def _handle_card_callback(self, callback_data: dict[str, Any]) -> dict[str, Any] | str:
         """Process a DingTalk Stream interactive card button click."""
-        from octop_gateway.approval import ApprovalDecision, choice_reply_text
+        from octop_gateway.approval import ApprovalDecision, approval_callback_metadata, choice_reply_text
 
         raw_content = callback_data.get("content")
         if isinstance(raw_content, str):
@@ -680,17 +696,18 @@ class DingTalkChannel(BaseChannel):
             conv_id = str(
                 params.get("octop_conversation_id") or (callback_data.get("spaceId") if conv_type == "2" else "") or ""
             ).strip()
-            self._handle_stream_message(
-                {
-                    "sender_id": operator_id or "unknown",
-                    "sender_nick": "",
-                    "conversation_id": conv_id,
-                    "conversation_type": conv_type,
-                    "msg_id": f"card:{request_id}:{choice_id}",
-                    "msgtype": "text",
-                    "text": {"content": reply_text},
-                }
-            )
+            stream_payload: dict[str, Any] = {
+                "sender_id": operator_id or "unknown",
+                "sender_nick": "",
+                "conversation_id": conv_id,
+                "conversation_type": conv_type,
+                "msg_id": f"card:{request_id}:{choice_id}",
+                "msgtype": "text",
+                "text": {"content": reply_text},
+            }
+            if isinstance(decision, ApprovalDecision):
+                stream_payload["_octop_hitl_callback"] = approval_callback_metadata(decision)
+            self._handle_stream_message(stream_payload)
 
         if isinstance(settled, dict):
             return {
@@ -1281,10 +1298,12 @@ class DingTalkChannel(BaseChannel):
                 timestamp = int(create_at) / 1000.0
 
         # Parse content parts
+        is_group = conversation_type == "2" and bool(conversation_id)
         parts = self._parse_content_parts(msgtype, raw_payload)
+        if is_group and parts:
+            parts = strip_at_mention_from_parts(parts, bot_name=self._config.bot_name)
 
         # Build metadata for routing
-        is_group = conversation_type == "2" and bool(conversation_id)
         subject_id = conversation_id if is_group else sender_id
         chat_type: Literal["direct", "group"] = "group" if is_group else "direct"
         metadata: dict[str, Any] = {
@@ -1308,6 +1327,10 @@ class DingTalkChannel(BaseChannel):
         if webhook_expires_at is not None:
             with contextlib.suppress(ValueError, TypeError):
                 metadata["webhook_expires_at"] = float(webhook_expires_at)
+
+        from octop_gateway.approval import attach_callback_metadata
+
+        attach_callback_metadata(metadata, raw_payload)
 
         return InboundMessage(
             channel_id=self.channel_id,
@@ -1333,8 +1356,6 @@ class DingTalkChannel(BaseChannel):
             text_data = payload.get("text", {})
             content = text_data.get("content", "") if isinstance(text_data, dict) else str(text_data)
             if content:
-                # Strip @bot mention prefix
-                content = self._strip_at_mention(content)
                 parts.append(TextContent(text=content))
 
         elif msgtype == "richText":
@@ -1385,19 +1406,9 @@ class DingTalkChannel(BaseChannel):
         return parts
 
     @staticmethod
-    def _strip_at_mention(text: str) -> str:
-        """Remove leading @bot mention from message text.
-
-        DingTalk prepends mentions like '@BotName ' to group messages.
-        """
-        # Common pattern: text starts with an @mention followed by space
-        stripped = text.strip()
-        if stripped.startswith("@"):
-            # Find the end of the mention (first space or newline)
-            idx = stripped.find(" ")
-            if idx > 0 and idx < 30:
-                stripped = stripped[idx + 1 :].strip()
-        return stripped or text
+    def _strip_at_mention(text: str, *, bot_name: str = "") -> str:
+        """Remove ``@bot`` mention from group message text."""
+        return strip_at_mention(text, bot_name=bot_name)
 
     @staticmethod
     def _extract_rich_text(content: Any) -> str:

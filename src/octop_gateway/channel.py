@@ -16,7 +16,7 @@ import mimetypes
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, fields
 from typing import Any, Self
@@ -32,7 +32,7 @@ from octop_gateway.constraints import (
     tool_hint_message,
 )
 from octop_gateway.group_context import GroupContextConfig, GroupContextManager
-from octop_gateway.media import MediaBackend
+from octop_gateway.media import MediaBackend, sniff_image_mime
 from octop_gateway.models import (
     AudioContent,
     ChannelSubject,
@@ -254,6 +254,28 @@ def _guess_content_type(url_or_path: str) -> str:
     return mime or "application/octet-stream"
 
 
+def _inbound_parts(message: InboundMessage) -> Iterator[ContentPart]:
+    """Visit the current turn and platform-supplied group context in storage order."""
+    yield from message.content
+    if message.group_context is not None:
+        for item in message.group_context.messages:
+            yield from item.content
+
+
+def _normalize_inline_images(message: InboundMessage) -> None:
+    """Check inline images even when the channel has no storage backend."""
+    for part in _inbound_parts(message):
+        if not isinstance(part, ImageContent) or not part.data or part.local_path:
+            continue
+        try:
+            # Sixteen base64 characters cover the longest signature (12 bytes).
+            header = base64.b64decode(part.data[:16], validate=True)
+        except (binascii.Error, ValueError):
+            # Preserve the original metadata and leave payload validation to the consumer.
+            continue
+        part.mime_type = sniff_image_mime(header) or part.mime_type
+
+
 class BaseChannel(ABC):
     """Abstract base class for all IM channel implementations.
 
@@ -316,9 +338,10 @@ class BaseChannel(ABC):
         self.last_reconnect_at: float | None = None
         self.dropped_duplicate = 0
         self.dropped_stale = 0
-        from octop_gateway.approval import SettledRequests
+        from octop_gateway.approval import PromptRegistry, SettledRequests
 
         self._approval_settled = SettledRequests()
+        self._approval_prompts = PromptRegistry()
 
     def note_inbound(self) -> None:
         """Record that a user message was accepted for processing."""
@@ -545,7 +568,9 @@ class BaseChannel(ABC):
         """Convenience: push a text-only message proactively."""
         await self._acquire_rate_slot()
         resolved = self.resolve_push_subject(subject)
+        self._mark_receipt_attempted()
         await self._send_text(resolved, text)
+        self._mark_receipt_delivered()
 
     # ------- Platform primitives (subclasses implement) ---------------------
 
@@ -720,15 +745,8 @@ class BaseChannel(ABC):
 
         ts = int(time.time())
 
-        content_groups = [message.content]
-        if message.group_context is not None:
-            content_groups.extend(item.content for item in message.group_context.messages)
-
-        index = 0
-        for parts in content_groups:
-            for part in parts:
-                await self._persist_media_part(part, index, ts)
-                index += 1
+        for index, part in enumerate(_inbound_parts(message)):
+            await self._persist_media_part(part, index, ts)
 
     async def _persist_media_part(self, part: ContentPart, index: int, timestamp: int) -> None:
         """Persist one inbound media part, including platform group context."""
@@ -752,26 +770,29 @@ class BaseChannel(ABC):
             return
 
         try:
-            # Image downloaders may identify the actual format from file bytes.
-            # Resolve the storage extension only after applying that information.
             if isinstance(part, ImageContent) and mime.startswith("image/"):
                 part.mime_type = mime
             else:
                 part.mime_type = part.mime_type or mime
-            filename = self._resolve_media_filename(part, index, timestamp)
-            key = f"{self.channel_type}/{self._channel_id}/{filename}"
-            await self._media_backend.save(data, key)
-            part.local_path = key
-            part.size = len(data)
-            logger.info(
-                "Media persisted: %s (%d bytes) -> key=%s",
-                type(part).__name__,
-                len(data),
-                key,
-            )
+            await self._save_inbound_media(part, data, index, timestamp)
         except Exception:  # pylint: disable=broad-except
             # Remote fetchers and MediaBackend implementations are host-provided.
             logger.warning("Failed to persist media: url=%s", url[:100], exc_info=True)
+
+    async def _save_inbound_media(
+        self, part: ImageContent | VideoContent | AudioContent | FileContent, data: bytes, index: int, timestamp: int
+    ) -> None:
+        """Resolve image metadata from downloaded or decrypted bytes before naming the file."""
+        if self._media_backend is None:
+            return
+        if isinstance(part, ImageContent):
+            part.mime_type = sniff_image_mime(data) or part.mime_type
+        filename = self._resolve_media_filename(part, index, timestamp)
+        key = f"{self.channel_type}/{self._channel_id}/{filename}"
+        await self._media_backend.save(data, key)
+        part.local_path = key
+        part.size = len(data)
+        logger.info("Media persisted: %s (%d bytes) -> key=%s", type(part).__name__, len(data), key)
 
     @staticmethod
     def _safe_media_filename(filename: str, fallback: str = "attachment") -> str:
@@ -966,6 +987,7 @@ class BaseChannel(ABC):
         # policy.  A non-triggering group message is intentionally observed but
         # never enters the agent's durable conversation thread.
         self._track_subject(message)
+        _normalize_inline_images(message)
         # Persist media before a passive group message is reduced into the
         # short-lived context buffer. The manager avoids downloads for messages
         # that mention-only/history-none policies will discard.
@@ -1150,6 +1172,11 @@ class BaseChannel(ABC):
         receipt = _inbound_receipt.get()
         if receipt is not None:
             receipt.delivered = True
+
+    @staticmethod
+    def _receipt_already_delivered() -> bool:
+        receipt = _inbound_receipt.get()
+        return receipt is not None and receipt.delivered
 
     @staticmethod
     def _has_outbound_text_filter() -> bool:
@@ -1377,23 +1404,28 @@ class BaseChannel(ABC):
         """Accept the first click on a card. A repeat returns ``first`` false."""
         from octop_gateway.approval import accept_click
 
-        return accept_click(self._approval_settled, request_id, choice_id, explicit)
+        prompt = self._approval_prompts.get(request_id)
+        return accept_click(self._approval_settled, request_id, choice_id, explicit, prompt=prompt)
 
     async def request_approval(self, subject: ChannelSubject, prompt: object) -> None:
         """Push a human-in-the-loop prompt.
 
         A channel that can show buttons implements :meth:`approval_card` and
-        :meth:`send_approval_card`. Any other channel, and a failed card send,
-        gets the plain-text form.
+        :meth:`send_approval_card`. Any other channel, an open-ended question,
+        a mode the platform cannot render natively (such as multi-select on
+        button-only channels), or a failed card send gets the plain-text form.
         """
         from octop_gateway.approval import ApprovalPrompt, approval_fallback_text
 
         if not isinstance(prompt, ApprovalPrompt):
             raise TypeError("request_approval expects ApprovalPrompt")
+        if prompt.choices:
+            self._approval_prompts.remember(prompt)
         card = self.approval_card(subject, prompt) if prompt.choices else None
         if card is not None:
             try:
                 if await self.send_approval_card(subject, card):
+                    self._mark_receipt_delivered()
                     return
             except Exception:
                 logger.exception("%s approval card failed; falling back to text", self.channel_type)

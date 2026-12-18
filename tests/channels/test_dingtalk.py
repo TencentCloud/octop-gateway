@@ -107,9 +107,57 @@ class TestDingTalkChannelUnit:
         assert msg.channel_subject.chat_type == "group"
         assert msg.metadata["sender_id"] == "staff_group_member"
         assert msg.metadata["bot_mentioned"] is True
+        assert msg.text == "hello group"
         assert ch._is_duplicate("msg_dt_grp_1") is False
         assert ch._is_duplicate("msg_dt_grp_1") is True
         assert ch.dropped_duplicate == 1
+
+    def test_parse_inbound_mention_stripping_group_vs_direct_and_bot_name(self) -> None:
+        config = DingTalkConfig(app_key="test_key", app_secret="test_secret")
+        ch = DingTalkChannel(processor=_noop_processor, config=config)
+
+        # Direct messages must keep @mentions (e.g. addressing an expert).
+        dm = ch.parse_inbound(
+            {
+                "msgtype": "text",
+                "text": {"content": "@代码专家 看看这个 PR"},
+                "sender_id": "staff_001",
+                "conversation_id": "conv_dm",
+                "conversation_type": "1",
+                "msg_id": "msg_dt_dm_at",
+            }
+        )
+        assert dm.text == "@代码专家 看看这个 PR"
+
+        # Group richText also strips the leading @bot mention (including \u2005).
+        rich_grp = ch.parse_inbound(
+            {
+                "msgtype": "richText",
+                "content": {"richText": [{"text": "@Bot\u2005请分析附件"}]},
+                "sender_id": "staff_001",
+                "conversation_id": "cid_group_999",
+                "conversation_type": "2",
+                "msg_id": "msg_dt_rich_at",
+            }
+        )
+        assert rich_grp.text == "请分析附件"
+
+        # Explicit bot_name strips trailing/exact bot mention without touching other @mentions.
+        named_ch = DingTalkChannel(
+            processor=_noop_processor,
+            config=DingTalkConfig(app_key="test_key", app_secret="test_secret", bot_name="小卡拉米"),
+        )
+        named_grp = named_ch.parse_inbound(
+            {
+                "msgtype": "text",
+                "text": {"content": "问一下 @代码专家 @小卡拉米"},
+                "sender_id": "staff_001",
+                "conversation_id": "cid_group_999",
+                "conversation_type": "2",
+                "msg_id": "msg_dt_named_at",
+            }
+        )
+        assert named_grp.text == "问一下 @代码专家"
 
     def test_parse_inbound_with_webhook(self) -> None:
         config = DingTalkConfig(app_key="test_key", app_secret="test_secret")
