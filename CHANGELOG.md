@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 微信 iLink 媒体 CDN 上传失败时有限重试，发送失败提示并向调用方报告失败，避免将文字提示误判为媒体投递成功。
+
 - 多渠道接收图片时，按文件头识别 JPEG、PNG、GIF 和 WebP，纠正错误的图片类型和保存后缀，避免通用二进制类型导致模型拒绝图片。
 
 ## [1.0.7] - 2026-12-09

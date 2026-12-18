@@ -601,3 +601,44 @@ async def test_typing_start_is_not_sent_after_the_turn_stops() -> None:
     ok = await ch._typing_once(_subject(), status=1, turn=turn)
     assert ok is False
     send_typing.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_weixin_media_failure_is_not_delivery_success() -> None:
+    ch = WeixinChannel(processor=_noop_processor, config=_make_config())
+    subject = ChannelSubject(
+        subject_id="wx_target_user",
+        metadata={"account_id": "acc_001", "from_user_id": "wx_target_user"},
+    )
+    with (
+        patch.object(ch, "_deliver_media", new=AsyncMock(return_value=False)),
+        patch.object(ch, "_dispatch_text", new=AsyncMock()) as notification,
+        pytest.raises(RuntimeError, match="Weixin media delivery failed"),
+    ):
+        await ch._send_media(subject, FileContent(filename="paper.pdf"))
+    notification.assert_awaited_once_with(subject, "媒体发送失败，请稍后重试。", prepaid_first=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("statuses", "expected"), [([500, 500, 500], None), ([500, 200], "uploaded"), ([400], None)])
+async def test_weixin_cdn_upload_retries_server_errors(statuses: list[int], expected: str | None) -> None:
+    from octop_gateway.channels.weixin.media import encrypt_and_upload
+
+    responses = []
+    for status in statuses:
+        response = MagicMock()
+        response.status = status
+        response.headers = {"x-encrypted-param": "uploaded"} if status == 200 else {}
+        context = MagicMock()
+        context.__aenter__ = AsyncMock(return_value=response)
+        context.__aexit__ = AsyncMock(return_value=False)
+        responses.append(context)
+    session = MagicMock()
+    session.post.side_effect = responses
+    with patch("octop_gateway.channels.weixin.media.asyncio.sleep", new=AsyncMock()):
+        result = await encrypt_and_upload(session, "https://example.invalid/upload", b"image", b"0123456789abcdef")
+    assert result == expected
+    assert session.post.call_count == len(statuses)
+    assert all(
+        call.kwargs["data"] == session.post.call_args_list[0].kwargs["data"] for call in session.post.call_args_list
+    )
