@@ -239,3 +239,79 @@ def split_markdown_chunks(text: str, limit: int) -> list[str]:
         chunks.append(full_chunk)
 
     return chunks
+
+
+# ---------------------------------------------------------------------------
+# Plain-text group @mention stripping (WeCom / DingTalk / Yuanbao)
+# ---------------------------------------------------------------------------
+
+_LEADING_AT_MENTION_RE = re.compile(r"^[^\S\n]*@[^\s]+(?:\s+|$)")
+
+
+def strip_at_mention(text: str, *, bot_name: str = "") -> str:
+    """Strip a bot's plain-text ``@mention`` from group message text.
+
+    Used by platforms whose group callbacks deliver plain text like
+    ``"@BotName hello"`` (or ``"@BotName\\u2005hello"``) without structured
+    mention metadata.
+
+    - When ``bot_name`` is configured, removes every ``@<bot_name>`` occurrence
+      (case-insensitive, supporting spaces in the name and mid/trailing mentions)
+      without touching other ``@mentions`` or email addresses.
+    - When ``bot_name`` is empty, removes only the leading ``@token`` and its
+      trailing separator (space, tab, ``\\u2005``, ``\\u00a0``, or newline),
+      preserving any subsequent ``@mentions`` in the message.
+    """
+    if not text:
+        return text
+
+    target = bot_name.strip().lstrip("@")
+    if target:
+        pattern = re.compile(
+            rf"(?<![\w.])@{re.escape(target)}(?=[\s,\uFF0C:\uFF1A;\uFF1B!\uFF01?\uFF1F]|$)[^\S\n]*[,\uFF0C]?[^\S\n]*",
+            re.IGNORECASE,
+        )
+        cleaned = pattern.sub("", text)
+        if cleaned == text:
+            return text
+        cleaned = re.sub(r"[^\S\n]{2,}", " ", cleaned)
+        cleaned = re.sub(r"[^\S\n]+\n", "\n", cleaned)
+        cleaned = re.sub(r"\n[^\S\n]+", "\n", cleaned)
+        return cleaned.strip()
+
+    match = _LEADING_AT_MENTION_RE.match(text)
+    if match is None:
+        return text
+    return text[match.end() :]
+
+
+def strip_at_mention_from_parts(
+    parts: list[ContentPart],
+    *,
+    bot_name: str = "",
+) -> list[ContentPart]:
+    """Strip plain-text bot ``@mention`` from inbound ``ContentPart`` items.
+
+    When ``bot_name`` is empty, only the first non-empty ``TextContent`` has its
+    leading ``@mention`` stripped; when ``bot_name`` is configured, every
+    ``TextContent`` is checked.
+    """
+    if not parts:
+        return parts
+
+    target = bot_name.strip().lstrip("@")
+    updated: list[ContentPart] = []
+    stripped_leading = False
+
+    for part in parts:
+        if isinstance(part, TextContent) and part.text and (target or not stripped_leading):
+            cleaned = strip_at_mention(part.text, bot_name=target)
+            stripped_leading = True
+            if cleaned:
+                updated.append(TextContent(text=cleaned) if cleaned != part.text else part)
+            continue
+        updated.append(part)
+
+    if not updated:
+        updated.append(TextContent(text=""))
+    return updated
