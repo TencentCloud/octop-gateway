@@ -844,6 +844,86 @@ class TelegramChannel(BaseChannel):
                 self.interactions.pending.pop(token, None)
             raise
 
+    def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
+        from octop_gateway.approval import ApprovalPrompt
+
+        if self._app is None or not isinstance(prompt, ApprovalPrompt) or not prompt.choices or prompt.multi_select:
+            return None
+        raw_chat = str(subject.metadata.get("chat_id") or subject.subject_id).split(":topic:", 1)[0]
+        try:
+            int(raw_chat)
+        except ValueError:
+            return None
+        return {"prompt": prompt}
+
+    async def send_approval_card(self, subject: ChannelSubject, card: object) -> bool:
+        from octop_gateway.approval import (
+            ApprovalChoice,
+            ApprovalDecision,
+            ApprovalPrompt,
+            approval_callback_metadata,
+            telegram_prompt_text,
+        )
+
+        if self._app is None or not isinstance(card, dict):
+            return False
+        prompt = card.get("prompt")
+        if not isinstance(prompt, ApprovalPrompt) or not prompt.choices:
+            return False
+        resolved = self.resolve_push_subject(subject)
+        base_meta = dict(resolved.metadata)
+        raw_chat = str(base_meta.get("chat_id") or resolved.subject_id).split(":topic:", 1)[0]
+        base_meta.setdefault("chat_id", raw_chat)
+        base_meta.setdefault("user_id", str(base_meta.get("sender_id") or raw_chat))
+        send_subject = ChannelSubject(
+            subject_id=resolved.subject_id,
+            display_name=resolved.display_name,
+            chat_type=resolved.chat_type,
+            metadata=base_meta,
+        )
+
+        def _make_action(choice: ApprovalChoice) -> Callable[[], Awaitable[None]]:
+            async def _on_click() -> None:
+                decision = self.accept_approval_click(
+                    prompt.request_id,
+                    choice.choice_id,
+                    choice.settled or choice.label,
+                )
+                if not isinstance(decision, ApprovalDecision) or not decision.first:
+                    return
+                click_meta = dict(base_meta)
+                click_meta.update(approval_callback_metadata(decision))
+                user_id_str = str(click_meta.get("user_id") or raw_chat)
+                click_meta.setdefault("sender_id", user_id_str)
+                msg = InboundMessage(
+                    channel_id=self.channel_id,
+                    channel_type=self.channel_type,
+                    tenant_id=self._tenant_id,
+                    channel_subject=ChannelSubject(
+                        subject_id=send_subject.subject_id,
+                        display_name=send_subject.display_name or user_id_str,
+                        chat_type=send_subject.chat_type,
+                        metadata=click_meta,
+                    ),
+                    channel_session_id=self._connection_session or f"{self.channel_id}-unconnected",
+                    content=[TextContent(text=decision.reply_text)],
+                    metadata=click_meta,
+                )
+                self.note_inbound()
+                self.enqueue(msg)
+
+            return _on_click
+
+        actions: list[tuple[str, Callable[[], Awaitable[None]]]] = [
+            (choice.label[:64], _make_action(choice)) for choice in prompt.choices[:20]
+        ]
+        try:
+            await self.send_buttons(send_subject, telegram_prompt_text(prompt), actions, ttl=3600)
+        except TelegramError:
+            logger.warning("Telegram approval keyboard failed; falling back to text", exc_info=True)
+            return False
+        return True
+
     async def _handle_callback(self, update: Any, _context: Any = None) -> None:
         query = update.callback_query
         if not query:

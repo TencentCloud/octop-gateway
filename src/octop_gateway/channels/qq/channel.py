@@ -596,14 +596,19 @@ class QQChannel(BaseChannel):
         return out
 
     def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
-        from octop_gateway.approval import ApprovalPrompt, qq_keyboard
+        from octop_gateway.approval import ApprovalPrompt, qq_keyboard, qq_prompt_text
 
-        if not isinstance(prompt, ApprovalPrompt) or not prompt.choices:
+        if (
+            not isinstance(prompt, ApprovalPrompt)
+            or not prompt.choices
+            or prompt.multi_select
+            or (prompt.kind == "question" and len(prompt.choices) > 10)
+        ):
             return None
         msg_type, _meta = self._resolve_send_routing(subject)
         if msg_type in ("channel", "direct"):
             return None
-        text = "\n".join(part for part in (prompt.title.strip(), prompt.body.strip()) if part)
+        text = qq_prompt_text(prompt)
         return {
             "content": "",
             "msg_type": 2,
@@ -671,7 +676,7 @@ class QQChannel(BaseChannel):
 
     async def _on_interaction(self, data: dict[str, Any]) -> None:
         """Ack a button click and resume the turn as a normal message."""
-        from octop_gateway.approval import ApprovalDecision, choice_reply_text
+        from octop_gateway.approval import ApprovalDecision, approval_callback_metadata, choice_reply_text
 
         interaction_id = str(data.get("id") or "").strip()
         if interaction_id and self._is_duplicate(interaction_id):
@@ -687,6 +692,7 @@ class QQChannel(BaseChannel):
             parsed = json.loads(button_data) if button_data else None
         except ValueError:
             parsed = None
+        callback_meta: dict[str, object] | None = None
         if isinstance(parsed, dict) and parsed.get("choice_id"):
             request_id = str(parsed.get("request_id") or "")
             choice_id = str(parsed.get("choice_id") or "")
@@ -694,6 +700,7 @@ class QQChannel(BaseChannel):
             if isinstance(decision, ApprovalDecision):
                 text = decision.reply_text
                 first = decision.first
+                callback_meta = approval_callback_metadata(decision)
             else:
                 text = choice_reply_text(request_id, choice_id)
         if interaction_id:
@@ -743,6 +750,8 @@ class QQChannel(BaseChannel):
                 "user_openid": sender,
                 "author": {"user_openid": sender, "id": sender},
             }
+        if callback_meta is not None:
+            body["_octop_hitl_callback"] = callback_meta
         self.note_inbound()
         self.enqueue({"t": event_type, "d": body})
 
@@ -1612,6 +1621,10 @@ class QQChannel(BaseChannel):
             user_openid = (author.get("user_openid") if isinstance(author, dict) else None) or data.get("user_openid")
             if user_openid:
                 metadata["user_openid"] = user_openid
+
+        from octop_gateway.approval import attach_callback_metadata
+
+        attach_callback_metadata(metadata, data)
 
         message = InboundMessage(
             channel_id=self.channel_id,
