@@ -16,6 +16,19 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 
+def sniff_image_mime(data: bytes) -> str | None:
+    """Identify common image signatures from the first 12 bytes, without decoding pixels."""
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
 class MediaBackend(ABC):
     """Abstract backend for persisting media files.
 

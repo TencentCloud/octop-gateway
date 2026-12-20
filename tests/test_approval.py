@@ -116,10 +116,31 @@ def test_feishu_card_carries_choice_ids() -> None:
 
 def test_wecom_card_uses_task_id() -> None:
     card = wecom_template_card(_prompt())
+    assert card["card_type"] == "button_interaction"
     assert card["task_id"] == "pend1"
     assert card["button_list"][0]["key"] == "approve"
     assert card["main_title"] == {"title": "Allow bash?", "desc": "rm -rf tmp"}
     assert "sub_title_text" not in card
+
+
+def test_wecom_question_card_uses_vote_interaction_rows() -> None:
+    prompt = ApprovalPrompt(
+        request_id="ask1",
+        kind="question",
+        title="数据库选型",
+        body="请选择本项目使用的数据库",
+        choices=(
+            ApprovalChoice("PostgreSQL", "PostgreSQL（推荐）", "primary"),
+            ApprovalChoice("SQLite", "SQLite（轻量本地）", "primary"),
+        ),
+    )
+    card = wecom_template_card(prompt)
+    assert card["card_type"] == "vote_interaction"
+    assert card["task_id"] == "ask1"
+    assert card["submit_button"] == {"text": "Submit", "key": "submit"}
+    options = card["checkbox"]["option_list"]
+    assert [o["id"] for o in options] == ["PostgreSQL", "SQLite"]
+    assert [o["text"] for o in options] == ["PostgreSQL（推荐）", "SQLite（轻量本地）"]
 
 
 def test_wecom_card_splits_multiline_body_into_desc_and_subtitle() -> None:
@@ -176,3 +197,236 @@ def test_settled_cards_drop_the_original_buttons() -> None:
     retired = wecom_settled_card("pend1", "Allow all")
     assert retired["replace_text"] == "Allow all"
     assert retired["button_list"][0]["key"] == "settled"
+
+
+def test_fallback_text_prefers_host_copy_and_omits_number_hint_when_empty() -> None:
+    open_prompt = ApprovalPrompt(
+        request_id="ask-open",
+        kind="question",
+        title="猜城市",
+        body="你们那儿现在热不热？",
+        choices=(),
+        number_hint="直接回复编号即可",
+    )
+    rendered = approval_fallback_text(open_prompt)
+    assert rendered == "猜城市\n你们那儿现在热不热？"
+    assert "直接回复编号即可" not in rendered
+
+    host_prompt = ApprovalPrompt(
+        request_id="ask-host",
+        kind="question",
+        title="偏好",
+        body="选几个？",
+        choices=(ApprovalChoice("opt_0", "A", description="说明A"),),
+        multi_select=True,
+        fallback_text="宿主渲染的权威多选文本",
+    )
+    assert approval_fallback_text(host_prompt) == "宿主渲染的权威多选文本"
+
+
+@pytest.mark.asyncio
+async def test_short_choice_ids_resolve_single_and_multi_select_labels() -> None:
+    channel = _CardChannel(processor=None)  # type: ignore[arg-type]
+    prompt = ApprovalPrompt(
+        request_id="ask-multi",
+        kind="question",
+        title="技术栈",
+        body="用哪些？",
+        choices=(
+            ApprovalChoice("opt_0", "PostgreSQL", "primary", "已选择：PostgreSQL", "关系型", "PostgreSQL"),
+            ApprovalChoice("opt_1", "Redis", "primary", "已选择：Redis", "缓存", "Redis"),
+            ApprovalChoice("opt_2", "SQLite", "primary", "已选择：SQLite", "嵌入式", "SQLite"),
+        ),
+        multi_select=True,
+        submit_label="Submit",
+    )
+    await channel.request_approval(ChannelSubject(subject_id="u1"), prompt)
+
+    wecom_card = wecom_template_card(prompt)
+    assert wecom_card["card_type"] == "vote_interaction"
+    assert wecom_card["checkbox"]["mode"] == 1
+    assert wecom_card["submit_button"] == {"text": "Submit", "key": "submit"}
+
+    decision = channel.accept_approval_click("ask-multi", "opt_0; opt_2")
+    assert decision is not None
+    assert decision.first is True
+    assert decision.reply_text == "PostgreSQL; SQLite"
+    assert decision.label == "PostgreSQL, SQLite"
+    assert decision.choice_ids == ("opt_0", "opt_2")
+    assert decision.values == ("PostgreSQL", "SQLite")
+
+
+@pytest.mark.asyncio
+async def test_custom_host_approval_value_and_neutral_interaction_metadata() -> None:
+    from octop_gateway.approval import approval_callback_metadata, unpack_wecom_choice, wecom_button_key
+
+    channel = _CardChannel(processor=None)  # type: ignore[arg-type]
+    prompt = ApprovalPrompt(
+        request_id="job-42",
+        kind="approval",
+        title="Deploy release?",
+        body="prod-eu-west",
+        choices=(
+            ApprovalChoice("confirm", "Ship it", "primary", "Shipped", value="/deploy confirm job-42"),
+            ApprovalChoice("abort", "Cancel", "danger", "Cancelled", value="/deploy abort job-42"),
+        ),
+    )
+    await channel.request_approval(ChannelSubject(subject_id="u1"), prompt)
+
+    key = wecom_button_key("confirm", "Shipped")
+    assert unpack_wecom_choice(key) == ("confirm", "Shipped")
+
+    decision = channel.accept_approval_click("job-42", "confirm")
+    assert decision is not None
+    assert decision.reply_text == "/deploy confirm job-42"
+    assert decision.label == "Shipped"
+    meta = approval_callback_metadata(decision)
+    assert meta["interaction"] == {
+        "request_id": "job-42",
+        "choice_id": "confirm",
+        "choice_ids": ["confirm"],
+        "values": ["/deploy confirm job-42"],
+        "reply_text": "/deploy confirm job-42",
+    }
+
+
+def test_feishu_and_qq_question_cards_stack_rows_and_preserve_descriptions() -> None:
+    from octop_gateway.approval import qq_prompt_text
+
+    prompt = ApprovalPrompt(
+        request_id="ask-q",
+        kind="question",
+        title="城市气候",
+        body="更像哪种天气？",
+        choices=(
+            ApprovalChoice("opt_0", "湿热沿海四季如夏型", "primary", description="全年温暖湿润"),
+            ApprovalChoice("opt_1", "干燥高原昼夜温差大型", "primary", description="早晚很凉"),
+        ),
+    )
+    feishu = feishu_interactive_card(prompt)
+    # 1 div + 2 stacked action rows (one choice per row)
+    assert len(feishu["elements"]) == 3
+    assert feishu["elements"][1]["tag"] == "action"
+    assert len(feishu["elements"][1]["actions"]) == 1
+    assert "全年温暖湿润" in feishu["elements"][0]["text"]["content"]
+
+    qq = qq_keyboard(prompt)
+    assert len(qq["content"]["rows"]) == 2
+    assert len(qq["content"]["rows"][0]["buttons"]) == 1
+    qq_text = qq_prompt_text(prompt)
+    assert "湿热沿海四季如夏型 — 全年温暖湿润" in qq_text
+
+
+@pytest.mark.asyncio
+async def test_multi_select_falls_back_to_text_on_non_checkbox_channels() -> None:
+    from octop_gateway.channels.dingtalk import DingTalkChannel, DingTalkConfig
+    from octop_gateway.channels.feishu import FeishuChannel, FeishuConfig
+    from octop_gateway.channels.qq.channel import QQChannel, QQConfig
+
+    prompt = ApprovalPrompt(
+        request_id="ask-ms",
+        kind="question",
+        title="多选",
+        body="可以选多个",
+        choices=(
+            ApprovalChoice("opt_0", "A", "primary"),
+            ApprovalChoice("opt_1", "B", "primary"),
+        ),
+        multi_select=True,
+        fallback_text="多选权威纯文本",
+    )
+    subject = ChannelSubject(subject_id="u1")
+
+    feishu = FeishuChannel(processor=None, config=FeishuConfig(app_id="a", app_secret="b"))  # type: ignore[arg-type]
+    dingtalk = DingTalkChannel(
+        processor=None,  # type: ignore[arg-type]
+        config=DingTalkConfig(app_key="a", app_secret="b", approval_card_template_id="tpl-1"),
+    )
+    qq = QQChannel(processor=None, config=QQConfig(app_id="a", secret="b"))  # type: ignore[arg-type]
+
+    assert feishu.approval_card(subject, prompt) is None
+    assert dingtalk.approval_card(subject, prompt) is None
+    assert qq.approval_card(subject, prompt) is None
+
+
+@pytest.mark.asyncio
+async def test_telegram_native_approval_card_and_callback_metadata() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from octop_gateway.channels.telegram.channel import TelegramChannel, TelegramConfig
+
+    sent_buttons: list[tuple[str, list[tuple[str, object]]]] = []
+    enqueued: list[object] = []
+
+    tg = TelegramChannel(processor=None, config=TelegramConfig(bot_token="123:abc"))  # type: ignore[arg-type]
+    tg._app = MagicMock()
+    tg.set_enqueue_callback(enqueued.append)
+
+    async def _fake_send_buttons(subject: ChannelSubject, text: str, actions: list, *, ttl: float = 300) -> None:
+        del subject, ttl
+        sent_buttons.append((text, actions))
+
+    tg.send_buttons = _fake_send_buttons  # type: ignore[method-assign]
+    tg._send_text = AsyncMock()  # type: ignore[method-assign]
+
+    single = ApprovalPrompt(
+        request_id="ask-tg-1",
+        kind="question",
+        title="数据库",
+        body="选哪个？",
+        choices=(
+            ApprovalChoice("opt_0", "PostgreSQL", "primary", "已选择：PostgreSQL", "并发强", "PostgreSQL"),
+            ApprovalChoice("opt_1", "SQLite", "primary", "已选择：SQLite", "零运维", "SQLite"),
+        ),
+    )
+    subject = ChannelSubject(subject_id="10001", metadata={"chat_id": "10001", "user_id": "20002"})
+    await tg.request_approval(subject, single)
+    assert len(sent_buttons) == 1
+    assert "并发强" in sent_buttons[0][0]
+    assert [label for label, _ in sent_buttons[0][1]] == ["PostgreSQL", "SQLite"]
+
+    # Simulate clicking the first button.
+    callback_fn = sent_buttons[0][1][0][1]
+    await callback_fn()  # type: ignore[operator]
+    assert len(enqueued) == 1
+    msg = enqueued[0]
+    assert msg.text == "PostgreSQL"  # type: ignore[attr-defined]
+    assert msg.metadata["octop_hitl_card_callback"] is True  # type: ignore[attr-defined]
+    assert msg.metadata["octop_hitl_request_id"] == "ask-tg-1"  # type: ignore[attr-defined]
+    assert msg.metadata["octop_hitl_choice_id"] == "opt_0"  # type: ignore[attr-defined]
+    assert msg.metadata["sender_id"] == "20002"  # type: ignore[attr-defined]
+
+    # Multi-select falls back to authoritative text.
+    multi = ApprovalPrompt(
+        request_id="ask-tg-2",
+        kind="question",
+        title="多选",
+        body="选多个",
+        choices=single.choices,
+        multi_select=True,
+        fallback_text="Telegram多选纯文本",
+    )
+    await tg.request_approval(subject, multi)
+    tg._send_text.assert_awaited_once()
+    assert tg._send_text.await_args.args[1] == "Telegram多选纯文本"
+
+
+def test_wecom_question_card_preserves_progress_suffix_and_descriptions() -> None:
+    prompt = ApprovalPrompt(
+        request_id="ask-long-q2",
+        kind="question",
+        title="这是一个非常非常非常非常非常非常长的多题确认标题 (2/3)",
+        body="选哪种方案？",
+        choices=(
+            ApprovalChoice("opt_0", "方案A", "primary", "已选择：方案A", "改动最小", "方案A"),
+            ApprovalChoice("opt_1", "方案B", "primary", "已选择：方案B", "扩展性最好", "方案B"),
+        ),
+        submit_label="提交",
+    )
+    card = wecom_template_card(prompt)
+    title = card["main_title"]["title"]  # type: ignore[index]
+    assert len(title) <= 26
+    assert title.endswith(" (2/3)")
+    sub = card.get("sub_title_text", "")
+    assert "改动最小" in str(sub)
+    assert "扩展性最好" in str(sub)

@@ -591,7 +591,7 @@ class FeishuChannel(BaseChannel):
         ``/approve`` cannot find the pending turn. The card stores the session
         that sent it.
         """
-        from octop_gateway.approval import ApprovalDecision
+        from octop_gateway.approval import ApprovalDecision, approval_callback_metadata
 
         event = getattr(data, "event", None)
         action = getattr(event, "action", None) if event is not None else None
@@ -647,6 +647,7 @@ class FeishuChannel(BaseChannel):
             "chat_type": chat_type,
             "sender": {"sender_id": sender_id, "sender_type": "user"},
             "create_time": "",
+            "_octop_hitl_callback": approval_callback_metadata(decision),
         }
         if thread_id:
             payload["thread_id"] = thread_id
@@ -1071,7 +1072,7 @@ class FeishuChannel(BaseChannel):
     def approval_card(self, subject: ChannelSubject, prompt: object) -> object | None:
         from octop_gateway.approval import ApprovalPrompt, feishu_interactive_card
 
-        if not isinstance(prompt, ApprovalPrompt):
+        if not isinstance(prompt, ApprovalPrompt) or not prompt.choices or prompt.multi_select:
             return None
         card = feishu_interactive_card(prompt)
         _stamp_feishu_route(card, subject)
@@ -2092,6 +2093,10 @@ class FeishuChannel(BaseChannel):
         if reply_quote_text:
             metadata["reply_quote_text"] = reply_quote_text
             metadata["reply_to_text"] = reply_quote_text
+
+        from octop_gateway.approval import attach_callback_metadata
+
+        attach_callback_metadata(metadata, raw_payload)
 
         return InboundMessage(
             channel_id=self.channel_id,

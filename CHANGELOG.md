@@ -11,6 +11,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Telegram replies preserve links with a parenthesized filename such as `lesson_(rev2).pdf`.
 
+## [1.0.8] - 2026-12-18
+
+### 新增
+
+- 多个渠道支持用原生卡片展示提问和选项说明。企业微信支持多选，不支持多选的渠道使用文本提示。
+- Telegram 支持通过消息按钮处理审批和提问，并将选择结果回传给宿主。
+
+### 修复
+
+- 多渠道接收图片时，按文件头识别 JPEG、PNG、GIF 和 WebP，纠正错误的图片类型和保存后缀，避免通用二进制类型导致模型拒绝图片。
+
+### 变更
+
+- 企业微信收到消息后立即显示等待提示，后续回复原位更新，避免提问后多发勾号消息。
+- 企业微信、钉钉和元宝会去掉群消息中对机器人的 @ 提及，保留私聊中的 @ 内容。
+
 ## [1.0.7] - 2026-12-09
 
 ### 新增
