@@ -84,3 +84,9 @@ def test_backslash_parity_and_escaped_final_pipe():
     assert "b=value" in convert_tables_to_plain(text)
     text = "| a | b |\n|---|---|\n| value | final\\|"
     assert convert_tables_to_plain(text) == "- a=value | b=final|"
+
+
+def test_combining_accent_does_not_shift_table_columns():
+    table = "| Name | Count |\n| --- | --- |\n| Cafe\u0301 | 1 |\n| Café | 2 |"
+    lines = convert_markdown_tables(table).splitlines()
+    assert lines[3:5] == ["Cafe\u0301 | 1", "Café | 2"]

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep Markdown table columns aligned when cells contain nonspacing accents.
+
 ## [1.0.8] - 2026-12-18
 
 ### 新增
