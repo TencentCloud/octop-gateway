@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Telegram replies preserve links with a parenthesized filename such as `lesson_(rev2).pdf`.
+
 ## [1.0.8] - 2026-12-18
 
 ### 新增

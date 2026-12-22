@@ -121,7 +121,7 @@ def markdown_to_telegram_html(text: str) -> str:
     text = re.sub(r"```(\w*)\n?(.*?)```", _code_block, text, flags=re.DOTALL)
     text = re.sub(r"`([^`\n]+)`", lambda m: _ph(f"<code>{_escape_html(m.group(1))}</code>"), text)
     text = re.sub(
-        r"\[([^\]]+)\]\(([^)]+)\)",
+        r"\[([^\]]+)\]\(((?:[^()\n]|\([^()\n]*\))+)\)",
         lambda m: _ph(
             f'<a href="{escape(m.group(2).replace("<", "%3C").replace(">", "%3E"), quote=True)}">{_escape_html(m.group(1))}</a>'
         ),
