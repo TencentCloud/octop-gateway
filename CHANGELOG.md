@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional Feishu group session scopes (`group`, `group_sender`, `group_topic`, and `group_topic_sender`), preserving topic-based defaults and native reply routing.
+
 ## [1.0.8] - 2026-12-18
 
 ### 新增

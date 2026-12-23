@@ -99,6 +99,15 @@ class GroupHistoryMode(StrEnum):
     NONE = "none"
 
 
+class GroupSessionScope(StrEnum):
+    """Agent session identity within a group (currently supported by Feishu)."""
+
+    GROUP = "group"
+    GROUP_SENDER = "group_sender"
+    GROUP_TOPIC = "group_topic"
+    GROUP_TOPIC_SENDER = "group_topic_sender"
+
+
 @dataclass(frozen=True)
 class GroupContextPolicy:
     """Effective policy for one group conversation."""
@@ -110,6 +119,7 @@ class GroupContextPolicy:
     history_limit: int = 10
     history_ttl_seconds: float = 300.0
     clear_after_reply: bool = True
+    session_scope: GroupSessionScope = GroupSessionScope.GROUP_TOPIC
     owner_commands_only: bool = True
     owner_ids: tuple[str, ...] = ()
     owner_tools_only: bool = False
@@ -133,6 +143,7 @@ class GroupContextConfig:
     history_ttl_seconds: float = 300.0
     clear_after_reply: bool = True
     groups: dict[str, dict[str, object]] = field(default_factory=dict)
+    session_scope: str = GroupSessionScope.GROUP_TOPIC
     owner_commands_only: bool = True
     owner_ids: list[str] = field(default_factory=list)
     owner_tools_only: bool = False
@@ -154,6 +165,7 @@ class GroupContextConfig:
             history_ttl_seconds=float(str(data.get("history_ttl_seconds", 300.0))),
             clear_after_reply=bool(data.get("clear_after_reply", True)),
             groups=groups,
+            session_scope=str(data.get("session_scope", GroupSessionScope.GROUP_TOPIC)),
             owner_commands_only=_owner_only(data.get("owner_commands_only", True), "owner_commands_only"),
             owner_tools_only=_owner_only(data.get("owner_tools_only", False), "owner_tools_only"),
             owner_ids=list(_owner_ids(data.get("owner_ids", []))),
@@ -169,6 +181,7 @@ class GroupContextConfig:
                 "history_limit": self.history_limit,
                 "history_ttl_seconds": self.history_ttl_seconds,
                 "clear_after_reply": self.clear_after_reply,
+                "session_scope": self.session_scope,
                 "owner_commands_only": self.owner_commands_only,
                 "owner_tools_only": self.owner_tools_only,
                 "owner_ids": self.owner_ids,
@@ -192,6 +205,7 @@ class GroupContextConfig:
             history_limit=max(0, int(str(data.get("history_limit", 10)))),
             history_ttl_seconds=max(0.0, float(str(data.get("history_ttl_seconds", 300.0)))),
             clear_after_reply=bool(data.get("clear_after_reply", True)),
+            session_scope=_enum_value(GroupSessionScope, data.get("session_scope"), GroupSessionScope.GROUP_TOPIC),
             owner_commands_only=_owner_only(data.get("owner_commands_only", True), "owner_commands_only"),
             owner_tools_only=_owner_only(data.get("owner_tools_only", False), "owner_tools_only"),
             owner_ids=_owner_ids(data.get("owner_ids", [])),
@@ -207,6 +221,7 @@ class GroupContextConfig:
             "history_limit": values.get("history_limit", base.history_limit),
             "history_ttl_seconds": values.get("history_ttl_seconds", base.history_ttl_seconds),
             "clear_after_reply": values.get("clear_after_reply", base.clear_after_reply),
+            "session_scope": values.get("session_scope", base.session_scope),
             "owner_commands_only": values.get("owner_commands_only", base.owner_commands_only),
             "owner_tools_only": values.get("owner_tools_only", base.owner_tools_only),
             "owner_ids": values.get("owner_ids", base.owner_ids),
