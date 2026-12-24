@@ -471,7 +471,11 @@ class WeixinChannel(BaseChannel):
             await self._mark_content(user_id, subject)
             sent = await self._deliver_media(subject, media)
             if not sent:
-                await self._send_media_fallback_unlocked(subject, media)
+                try:
+                    await self._send_media_fallback_unlocked(subject)
+                except Exception:
+                    logger.exception("WeixinChannel media failure notification failed")
+                raise RuntimeError("Weixin media delivery failed")
 
     async def _deliver_media(self, subject: ChannelSubject, media: ContentPart) -> bool:
         meta = subject.metadata
@@ -625,13 +629,8 @@ class WeixinChannel(BaseChannel):
             inner["rawfilemd5"] = raw_md5
         return {"type": item_type, item_key: inner}
 
-    async def _send_media_fallback_unlocked(self, subject: ChannelSubject, media: ContentPart) -> None:
-        url = self._get_media_url(media)
-        label = self._get_media_label(media)
-        if url:
-            await self._dispatch_text(subject, f"[{label}: {url}]", prepaid_first=True)
-        elif getattr(media, "data", None) or getattr(media, "local_path", None):
-            await self._dispatch_text(subject, f"[{label} (local file)]", prepaid_first=True)
+    async def _send_media_fallback_unlocked(self, subject: ChannelSubject) -> None:
+        await self._dispatch_text(subject, "媒体发送失败，请稍后重试。", prepaid_first=True)
 
     async def fetch_remote_media(self, url: str) -> tuple[bytes, str]:
         """Download media URLs, attaching iLink bot auth headers when available."""
