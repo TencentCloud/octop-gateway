@@ -19,6 +19,7 @@ _CHANNEL_MAP: dict[str, str] = {
     "yuanbao": "octop_gateway.channels.yuanbao",
     "xiaoyi": "octop_gateway.channels.xiaoyi",
     "mqtt": "octop_gateway.channels.mqtt",
+    "nats": "octop_gateway.channels.nats",
     "telegram": "octop_gateway.channels.telegram",
     "slack": "octop_gateway.channels.slack",
     "whatsapp": "octop_gateway.channels.whatsapp",
@@ -41,6 +42,7 @@ class ChannelKind(StrEnum):
     YUANBAO = "yuanbao"
     XIAOYI = "xiaoyi"
     MQTT = "mqtt"
+    NATS = "nats"
     TELEGRAM = "telegram"
     SLACK = "slack"
     WHATSAPP = "whatsapp"
@@ -59,6 +61,7 @@ _CLASS_NAMES: dict[str, str] = {
     "yuanbao": "YuanbaoChannel",
     "xiaoyi": "XiaoyiChannel",
     "mqtt": "MQTTChannel",
+    "nats": "NATSChannel",
     "telegram": "TelegramChannel",
     "slack": "SlackChannel",
     "whatsapp": "WhatsAppChannel",
