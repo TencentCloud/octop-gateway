@@ -948,6 +948,11 @@ class QQChannel(BaseChannel):
             file_info = await self._upload_with_fallback(
                 subject.subject_id, msg_type, meta, file_type, url=url, data=local_bytes, filename=filename
             )
+            # Retry only before sending a message, when we still have the original MP4 bytes.
+            if not file_info and isinstance(media, VideoContent) and media.mime_type == "video/mp4" and local_bytes:
+                file_info = await self._upload_media(
+                    subject.subject_id, msg_type, meta, 4, data=local_bytes, filename="video.mp4"
+                )
         except Exception:  # pylint: disable=broad-except
             # Upload fallback spans QQ APIs and host-provided media storage.
             logger.exception("QQChannel send_media upload error")

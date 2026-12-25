@@ -45,6 +45,7 @@ from octop_gateway.models import (
     InboundMessage,
     MessageEvent,
     TextContent,
+    VideoContent,
 )
 
 # ---------------------------------------------------------------------------
@@ -1190,6 +1191,47 @@ class TestQQSendMediaLocal:
     """Verify send_media supports local files and falls back through the
     URL → base64 → fetch+base64 chain (mirrors finnie's QQ behavior).
     """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ["c2c", "group"])
+    @pytest.mark.parametrize("video_ok", [True, False])
+    async def test_mp4_delivery(self, route, video_ok, monkeypatch) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        subject = _qq_subject("recipient", msg_type=route, msg_id="video-request")
+        video = VideoContent(data=base64.b64encode(b"mp4 bytes").decode(), mime_type="video/mp4")
+        results = [{"file_info": "video"}] if video_ok else [None, {"file_info": "attachment"}]
+        upload = AsyncMock(side_effect=results)
+        send = AsyncMock()
+        monkeypatch.setattr(ch, "_upload_media", upload)
+        monkeypatch.setattr(ch, "_send_message", send)
+        monkeypatch.setattr(ch, "_send_text", AsyncMock())
+
+        await ch._send_media(subject, video)
+
+        assert [call.args[3] for call in upload.await_args_list] == ([2] if video_ok else [2, 4])
+        if not video_ok:
+            assert upload.await_args.kwargs["data"] == b"mp4 bytes"
+            assert upload.await_args.kwargs["filename"] == "video.mp4"
+        send.assert_awaited_once()
+        payload = send.await_args.args[1]
+        assert payload["media"] == results[-1]
+        assert payload["msg_id"] == "video-request"
+        assert payload["msg_type"] == 7
+
+    @pytest.mark.asyncio
+    async def test_mp4_both_uploads_fail_once(self, monkeypatch) -> None:
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        subject = _qq_subject("recipient", msg_type="c2c", msg_id="video-request")
+        video = VideoContent(data=base64.b64encode(b"mp4 bytes").decode(), mime_type="video/mp4")
+        upload = AsyncMock(return_value=None)
+        text = AsyncMock()
+        monkeypatch.setattr(ch, "_upload_media", upload)
+        monkeypatch.setattr(ch, "_send_text", text)
+
+        await ch._send_media(subject, video)
+
+        assert [call.args[3] for call in upload.await_args_list] == [2, 4]
+        text.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_c2c_local_path_uploads_via_base64(self, tmp_path) -> None:
