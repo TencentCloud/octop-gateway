@@ -1195,14 +1195,19 @@ class FeishuChannel(BaseChannel):
                 await self._deliver(subject, msg_type="image", content=content)
             elif isinstance(media, FileContent | AudioContent | VideoContent):
                 file_key = await self._upload_file_to_feishu(media)
-                if isinstance(media, FileContent):
-                    filename = media.filename
-                elif isinstance(media, VideoContent):
+                if isinstance(media, VideoContent):
                     filename = self._video_filename(media)
+                    file_type = self._guess_feishu_file_type(filename, media.mime_type or "video/mp4")
+                    if file_type == "mp4":
+                        content = json.dumps({"file_key": file_key})
+                        await self._deliver(subject, msg_type="media", content=content)
+                    else:
+                        content = json.dumps({"file_key": file_key, "file_name": filename})
+                        await self._deliver(subject, msg_type="file", content=content)
                 else:
-                    filename = "audio"
-                content = json.dumps({"file_key": file_key, "file_name": filename})
-                await self._deliver(subject, msg_type="file", content=content)
+                    filename = media.filename if isinstance(media, FileContent) else "audio"
+                    content = json.dumps({"file_key": file_key, "file_name": filename})
+                    await self._deliver(subject, msg_type="file", content=content)
             else:
                 # Fallback: send URL as text
                 url = self._get_media_url(media)

@@ -125,9 +125,34 @@ class TestFeishuLocalImage:
         assert captured["url"].endswith("/im/v1/files")
         ch._send_message.assert_awaited_once()
         sent = ch._send_message.await_args.kwargs
-        assert sent["msg_type"] == "file"
+        assert sent["msg_type"] == "media"
         assert "file_key_mp4" in sent["content"]
-        assert "clip.mp4" in sent["content"]
+
+    @pytest.mark.asyncio
+    async def test_local_non_mp4_video_sends_as_file(self, tmp_path) -> None:
+        from octop_gateway.channels.feishu import FeishuChannel, FeishuConfig
+
+        backend = FileSystemMediaBackend(tmp_path)
+        await backend.save(b"WEBMBYTES", "feishu/cached/clip.webm")
+
+        ch = FeishuChannel(
+            processor=_noop,
+            config=FeishuConfig(app_id="a", app_secret="s"),
+        )
+        ch.set_media_backend(backend)
+        ch._upload_file_to_feishu = AsyncMock(return_value="file_key_webm")  # type: ignore[method-assign]
+        ch._send_message = AsyncMock(return_value={"code": 0})  # type: ignore[method-assign]
+
+        await ch._send_media(
+            _u("ou_user"),
+            VideoContent(local_path="feishu/cached/clip.webm", mime_type="video/webm"),
+        )
+
+        ch._send_message.assert_awaited_once()
+        sent = ch._send_message.await_args.kwargs
+        assert sent["msg_type"] == "file"
+        assert "file_key_webm" in sent["content"]
+        assert "clip.webm" in sent["content"]
 
     def test_video_filename_resolution(self) -> None:
         from octop_gateway.channels.feishu import FeishuChannel
