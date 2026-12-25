@@ -21,7 +21,14 @@ from unittest.mock import AsyncMock
 import pytest
 
 from octop_gateway.media import FileSystemMediaBackend
-from octop_gateway.models import ChannelSubject, FileContent, ImageContent, InboundMessage, MessageEvent
+from octop_gateway.models import (
+    ChannelSubject,
+    FileContent,
+    ImageContent,
+    InboundMessage,
+    MessageEvent,
+    VideoContent,
+)
 
 
 async def _noop(msg: InboundMessage) -> AsyncIterator[MessageEvent]:
@@ -73,6 +80,80 @@ class TestFeishuLocalImage:
         sent = ch._send_message.await_args.kwargs
         assert sent["msg_type"] == "image"
         assert "img_key_xyz" in sent["content"]
+
+    @pytest.mark.asyncio
+    async def test_local_video_uploads_via_file_api(self, tmp_path) -> None:
+        from octop_gateway.channels.feishu import FeishuChannel, FeishuConfig
+
+        backend = FileSystemMediaBackend(tmp_path)
+        await backend.save(b"MP4BYTES", "feishu/cached/clip.mp4")
+
+        ch = FeishuChannel(
+            processor=_noop,
+            config=FeishuConfig(app_id="a", app_secret="s"),
+        )
+        ch.set_media_backend(backend)
+
+        captured: dict[str, Any] = {}
+
+        class _FakeResp:
+            async def json(self) -> dict[str, Any]:
+                return {"code": 0, "data": {"file_key": "file_key_mp4"}}
+
+            async def __aenter__(self) -> _FakeResp:
+                return self
+
+            async def __aexit__(self, *args: object) -> None:
+                return None
+
+        class _FakeHTTP:
+            def post(self, url: str, *, headers: dict[str, str], data: Any) -> _FakeResp:
+                captured["url"] = url
+                captured["headers"] = headers
+                captured["form"] = data
+                return _FakeResp()
+
+        ch._ensure_http = AsyncMock(return_value=_FakeHTTP())  # type: ignore[method-assign]
+        ch._refresh_token = AsyncMock(return_value="tok_123")  # type: ignore[method-assign]
+        ch._send_message = AsyncMock(return_value={"code": 0})  # type: ignore[method-assign]
+
+        await ch._send_media(
+            _u("ou_user"),
+            VideoContent(local_path="feishu/cached/clip.mp4", mime_type="video/mp4"),
+        )
+
+        assert captured["url"].endswith("/im/v1/files")
+        ch._send_message.assert_awaited_once()
+        sent = ch._send_message.await_args.kwargs
+        assert sent["msg_type"] == "file"
+        assert "file_key_mp4" in sent["content"]
+        assert "clip.mp4" in sent["content"]
+
+    def test_video_filename_resolution(self) -> None:
+        from octop_gateway.channels.feishu import FeishuChannel
+
+        assert FeishuChannel._video_filename(VideoContent(local_path="output/demo.mov")) == "demo.mov"
+        assert FeishuChannel._video_filename(VideoContent(url="https://example.com/v/sample.mp4?sig=1")) == "sample.mp4"
+        assert FeishuChannel._video_filename(VideoContent()) == "video.mp4"
+
+    @pytest.mark.asyncio
+    async def test_local_video_upload_failure_falls_back_to_text(self) -> None:
+        from octop_gateway.channels.feishu import FeishuChannel, FeishuConfig
+
+        ch = FeishuChannel(
+            processor=_noop,
+            config=FeishuConfig(app_id="a", app_secret="s"),
+        )
+        ch._upload_file_to_feishu = AsyncMock(side_effect=RuntimeError("upload boom"))  # type: ignore[method-assign]
+        ch._send_text = AsyncMock()  # type: ignore[method-assign]
+
+        await ch._send_media(
+            _u("ou_user"),
+            VideoContent(local_path="output/clip.mp4", mime_type="video/mp4"),
+        )
+
+        ch._send_text.assert_awaited_once()
+        assert "local upload failed" in ch._send_text.await_args.args[1].lower()
 
 
 # ---------------------------------------------------------------------------

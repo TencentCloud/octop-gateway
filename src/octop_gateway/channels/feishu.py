@@ -19,6 +19,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Coroutine
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import quote, urlparse
 
@@ -42,6 +43,7 @@ from octop_gateway.models import (
     InboundMessage,
     MessageEventType,
     TextContent,
+    VideoContent,
 )
 from octop_gateway.push_routing import alias_subject_fields
 from octop_gateway.utils import close_event_stream, extract_media, extract_text, split_markdown_chunks
@@ -1184,16 +1186,21 @@ class FeishuChannel(BaseChannel):
 
         For images: reads bytes via MediaBackend, uploads to Feishu image API,
         sends image message with the resulting image_key.
-        For files/audio: same flow with the file API.
+        For files/audio/video: same flow with the file API.
         """
         try:
             if isinstance(media, ImageContent):
                 image_key = await self._upload_image_to_feishu(media)
                 content = json.dumps({"image_key": image_key})
                 await self._deliver(subject, msg_type="image", content=content)
-            elif isinstance(media, FileContent | AudioContent):
+            elif isinstance(media, FileContent | AudioContent | VideoContent):
                 file_key = await self._upload_file_to_feishu(media)
-                filename = media.filename if isinstance(media, FileContent) else "audio"
+                if isinstance(media, FileContent):
+                    filename = media.filename
+                elif isinstance(media, VideoContent):
+                    filename = self._video_filename(media)
+                else:
+                    filename = "audio"
                 content = json.dumps({"file_key": file_key, "file_name": filename})
                 await self._deliver(subject, msg_type="file", content=content)
             else:
@@ -1845,8 +1852,21 @@ class FeishuChannel(BaseChannel):
         except (aiohttp.ClientError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as e:
             raise RuntimeError(f"Feishu image upload HTTP error: {e}") from e
 
-    async def _upload_file_to_feishu(self, media: FileContent | AudioContent) -> str:
-        """Upload a file (or audio) to Feishu and return the file_key.
+    @staticmethod
+    def _video_filename(media: VideoContent) -> str:
+        """Derive a sensible filename for a VideoContent part."""
+        if media.local_path:
+            name = Path(media.local_path).name
+            if name:
+                return name
+        if media.url:
+            name = Path(urlparse(media.url).path).name
+            if name:
+                return name
+        return "video.mp4"
+
+    async def _upload_file_to_feishu(self, media: FileContent | AudioContent | VideoContent) -> str:
+        """Upload a file, audio, or video to Feishu and return the file_key.
 
         Reads bytes through :meth:`load_media_bytes` so the source can be a
         MediaBackend key or an external URL.
@@ -1856,6 +1876,10 @@ class FeishuChannel(BaseChannel):
         if isinstance(media, FileContent):
             filename = media.filename or "file"
             content_type = media.mime_type or mime or "application/octet-stream"
+            file_type = self._guess_feishu_file_type(filename, content_type)
+        elif isinstance(media, VideoContent):
+            filename = self._video_filename(media)
+            content_type = media.mime_type or mime or "video/mp4"
             file_type = self._guess_feishu_file_type(filename, content_type)
         else:
             filename = "audio.opus"
