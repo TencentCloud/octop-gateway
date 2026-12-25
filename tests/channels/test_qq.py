@@ -1219,6 +1219,41 @@ class TestQQSendMediaLocal:
         assert payload["msg_type"] == 7
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("path", "mime", "expected_name"),
+        [
+            ("private/demo.mp4", None, "demo.mp4"),
+            ("private/Clip.MP4", " Video/MP4; codecs=avc1", "Clip.MP4"),
+            ("private/blob", "video/mp4", "video.mp4"),
+            ("private/demo.webm", None, None),
+        ],
+    )
+    async def test_video_fallback_mime_and_filename(self, path, mime, expected_name, tmp_path, monkeypatch, caplog):
+        from octop_gateway.media import FileSystemMediaBackend
+
+        backend = FileSystemMediaBackend(tmp_path)
+        await backend.save(b"video bytes", path)
+        ch = QQChannel(processor=_noop_processor, config=_make_config())
+        ch.set_media_backend(backend)
+        upload = AsyncMock(side_effect=[None, {"file_info": "attachment"}])
+        monkeypatch.setattr(ch, "_upload_media", upload)
+        monkeypatch.setattr(ch, "_send_message", AsyncMock())
+        monkeypatch.setattr(ch, "_send_text", AsyncMock())
+        subject = _qq_subject("recipient", msg_type="c2c", msg_id="video-request")
+
+        with caplog.at_level("INFO"):
+            await ch._send_media(subject, VideoContent(local_path=path, mime_type=mime))
+
+        if expected_name is None:
+            upload.assert_awaited_once()
+            assert "retrying as a file attachment" not in caplog.text
+        else:
+            assert [call.args[3] for call in upload.await_args_list] == [2, 4]
+            assert upload.await_args.kwargs["filename"] == expected_name
+            assert "retrying as a file attachment" in caplog.text
+            assert path not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_mp4_both_uploads_fail_once(self, monkeypatch) -> None:
         ch = QQChannel(processor=_noop_processor, config=_make_config())
         subject = _qq_subject("recipient", msg_type="c2c", msg_id="video-request")

@@ -19,6 +19,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import PureWindowsPath
 from typing import Any, Self
 from urllib.parse import quote, urljoin, urlparse
 
@@ -937,9 +938,10 @@ class QQChannel(BaseChannel):
         # Pre-load bytes when inline source is available so we can attempt
         # base64 upload (covers both data and local_path uniformly).
         local_bytes: bytes | None = None
+        detected_mime = ""
         if has_inline:
             try:
-                local_bytes, _ = await self.load_media_bytes(media)
+                local_bytes, detected_mime = await self.load_media_bytes(media)
             except Exception:  # pylint: disable=broad-except
                 # MediaBackend implementations may raise backend-specific errors.
                 logger.warning("QQChannel send_media: failed to read inline bytes", exc_info=True)
@@ -949,10 +951,15 @@ class QQChannel(BaseChannel):
                 subject.subject_id, msg_type, meta, file_type, url=url, data=local_bytes, filename=filename
             )
             # Retry only before sending a message, when we still have the original MP4 bytes.
-            if not file_info and isinstance(media, VideoContent) and media.mime_type == "video/mp4" and local_bytes:
-                file_info = await self._upload_media(
-                    subject.subject_id, msg_type, meta, 4, data=local_bytes, filename="video.mp4"
-                )
+            if not file_info and isinstance(media, VideoContent) and local_bytes:
+                resolved_mime = (media.mime_type or detected_mime or "").partition(";")[0].strip().lower()
+                if resolved_mime == "video/mp4":
+                    path = PureWindowsPath(media.local_path or "")
+                    filename = path.name if path.suffix.lower() == ".mp4" else "video.mp4"
+                    logger.info("QQ MP4 upload failed, retrying as a file attachment")
+                    file_info = await self._upload_media(
+                        subject.subject_id, msg_type, meta, 4, data=local_bytes, filename=filename
+                    )
         except Exception:  # pylint: disable=broad-except
             # Upload fallback spans QQ APIs and host-provided media storage.
             logger.exception("QQChannel send_media upload error")
