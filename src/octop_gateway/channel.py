@@ -338,9 +338,10 @@ class BaseChannel(ABC):
         self.last_reconnect_at: float | None = None
         self.dropped_duplicate = 0
         self.dropped_stale = 0
-        from octop_gateway.approval import SettledRequests
+        from octop_gateway.approval import PromptRegistry, SettledRequests
 
         self._approval_settled = SettledRequests()
+        self._approval_prompts = PromptRegistry()
 
     def note_inbound(self) -> None:
         """Record that a user message was accepted for processing."""
@@ -567,7 +568,9 @@ class BaseChannel(ABC):
         """Convenience: push a text-only message proactively."""
         await self._acquire_rate_slot()
         resolved = self.resolve_push_subject(subject)
+        self._mark_receipt_attempted()
         await self._send_text(resolved, text)
+        self._mark_receipt_delivered()
 
     # ------- Platform primitives (subclasses implement) ---------------------
 
@@ -1171,6 +1174,11 @@ class BaseChannel(ABC):
             receipt.delivered = True
 
     @staticmethod
+    def _receipt_already_delivered() -> bool:
+        receipt = _inbound_receipt.get()
+        return receipt is not None and receipt.delivered
+
+    @staticmethod
     def _has_outbound_text_filter() -> bool:
         receipt = _inbound_receipt.get()
         return receipt is not None and (receipt.text_filter is not None or receipt.text_filter_finish is not None)
@@ -1396,23 +1404,28 @@ class BaseChannel(ABC):
         """Accept the first click on a card. A repeat returns ``first`` false."""
         from octop_gateway.approval import accept_click
 
-        return accept_click(self._approval_settled, request_id, choice_id, explicit)
+        prompt = self._approval_prompts.get(request_id)
+        return accept_click(self._approval_settled, request_id, choice_id, explicit, prompt=prompt)
 
     async def request_approval(self, subject: ChannelSubject, prompt: object) -> None:
         """Push a human-in-the-loop prompt.
 
         A channel that can show buttons implements :meth:`approval_card` and
-        :meth:`send_approval_card`. Any other channel, and a failed card send,
-        gets the plain-text form.
+        :meth:`send_approval_card`. Any other channel, an open-ended question,
+        a mode the platform cannot render natively (such as multi-select on
+        button-only channels), or a failed card send gets the plain-text form.
         """
         from octop_gateway.approval import ApprovalPrompt, approval_fallback_text
 
         if not isinstance(prompt, ApprovalPrompt):
             raise TypeError("request_approval expects ApprovalPrompt")
+        if prompt.choices:
+            self._approval_prompts.remember(prompt)
         card = self.approval_card(subject, prompt) if prompt.choices else None
         if card is not None:
             try:
                 if await self.send_approval_card(subject, card):
+                    self._mark_receipt_delivered()
                     return
             except Exception:
                 logger.exception("%s approval card failed; falling back to text", self.channel_type)

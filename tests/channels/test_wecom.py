@@ -164,6 +164,78 @@ class TestWeComChannelUnit:
         assert ch._is_duplicate("msg_002") is True
         assert ch.dropped_duplicate == 1
 
+    def test_parse_inbound_group_strips_bot_at_mention(self) -> None:
+        """Group text and mixed messages strip leading @bot while keeping DM @mentions."""
+        ch = WeComChannel(processor=_noop_processor, config=_make_config())
+
+        group_msg = ch.parse_inbound(
+            {
+                "msgid": "msg_grp_at_1",
+                "msgtype": "text",
+                "text": {"content": "@小卡拉米\u2005看看 github 上 TencentCloud/Octop 的 star"},
+                "from": {"userid": "user_abc"},
+                "chattype": "group",
+                "chatid": "chat_room_123",
+            }
+        )
+        assert group_msg.text == "看看 github 上 TencentCloud/Octop 的 star"
+
+        group_with_expert = ch.parse_inbound(
+            {
+                "msgid": "msg_grp_at_2",
+                "msgtype": "text",
+                "text": {"content": "@小卡拉米 @代码专家 看看这个 PR"},
+                "from": {"userid": "user_abc"},
+                "chattype": "group",
+                "chatid": "chat_room_123",
+            }
+        )
+        assert group_with_expert.text == "@代码专家 看看这个 PR"
+
+        mixed_msg = ch.parse_inbound(
+            {
+                "msgid": "msg_grp_at_3",
+                "msgtype": "mixed",
+                "mixed": {
+                    "msg_item": [
+                        {"msgtype": "text", "text": {"content": "@小卡拉米 帮看下截图"}},
+                        {"msgtype": "image", "image": {"url": "https://example.com/1.png"}},
+                    ]
+                },
+                "from": {"userid": "user_abc"},
+                "chattype": "group",
+                "chatid": "chat_room_123",
+            }
+        )
+        assert mixed_msg.text == "帮看下截图"
+
+        dm_msg = ch.parse_inbound(
+            {
+                "msgid": "msg_dm_at_1",
+                "msgtype": "text",
+                "text": {"content": "@代码专家 帮我看下这个仓库"},
+                "from": {"userid": "user_abc"},
+                "chattype": "single",
+            }
+        )
+        assert dm_msg.text == "@代码专家 帮我看下这个仓库"
+
+    def test_parse_inbound_group_exact_bot_name_strips_trailing_and_spaced_name(self) -> None:
+        cfg = WeComConfig(bot_id="b1", secret="s1", bot_name="小 卡拉米")
+        ch = WeComChannel(processor=_noop_processor, config=cfg)
+
+        msg = ch.parse_inbound(
+            {
+                "msgid": "msg_grp_named_1",
+                "msgtype": "text",
+                "text": {"content": "帮我看看 @代码专家 和 @小 卡拉米"},
+                "from": {"userid": "user_abc"},
+                "chattype": "group",
+                "chatid": "chat_room_123",
+            }
+        )
+        assert msg.text == "帮我看看 @代码专家 和"
+
     @pytest.mark.asyncio
     async def test_handle_inbound_enforces_group_context_owner_commands(self) -> None:
         """WeCom WS streaming path enforces group_context owner_commands_only."""
@@ -587,13 +659,65 @@ class TestWeComStreamConstraints:
         ch._ws_client = ws
         await ch.handle_inbound(_make_stream_payload(ws))
 
-        # First call should be the placeholder (finish=False).
+        # The waiting bubble opens as soon as the message is accepted with a
+        # configured placeholder, before the delayed first token.
         assert ws.calls, "expected at least the placeholder call"
         assert ws.calls[0]["content"] == "__PLACEHOLDER__"
         assert ws.calls[0]["finish"] is False
         # Final call should still complete the stream with the real content.
         assert ws.calls[-1]["finish"] is True
         assert "late hello" in ws.calls[-1]["content"]
+
+    @pytest.mark.asyncio
+    async def test_vote_interaction_callback_enqueues_selected_option(self) -> None:
+        """Clicking submit on a vote_interaction card enqueues the selected option."""
+        from unittest.mock import AsyncMock
+
+        async def _proc(msg: InboundMessage):
+            del msg
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=_proc, config=_make_config())
+        ws = _FakeWSClient()
+        ws.update_template_card = AsyncMock()  # type: ignore[attr-defined]
+        ch._ws_client = ws
+
+        enqueued: list[dict] = []
+        ch.enqueue = enqueued.append  # type: ignore[method-assign]
+
+        frame = {
+            "cmd": "aibot_event_callback",
+            "headers": {"req_id": "req-vote-1"},
+            "body": {
+                "msgid": "evt-vote-1",
+                "chattype": "single",
+                "from": {"userid": "u1"},
+                "event": {
+                    "eventtype": "template_card_event",
+                    "template_card_event": {
+                        "card_type": "vote_interaction",
+                        "task_id": "ask-1",
+                        "event_key": "submit",
+                        "selected_items": {
+                            "selected_item": [
+                                {
+                                    "question_key": "answer",
+                                    "option_ids": {"option_id": ["PostgreSQL"]},
+                                }
+                            ]
+                        },
+                    },
+                },
+            },
+        }
+        await ch._on_template_card(frame)
+
+        assert len(enqueued) == 1
+        assert enqueued[0]["text"]["content"] == "PostgreSQL"
+        ws.update_template_card.assert_awaited_once()
+        retired_card = ws.update_template_card.call_args.args[1]
+        assert retired_card["card_type"] == "vote_interaction"
+        assert retired_card["replace_text"] == "PostgreSQL"
 
     @pytest.mark.asyncio
     async def test_first_token_timeout_skipped_when_strategy_none(self) -> None:
@@ -738,6 +862,53 @@ class TestWeComStreamConstraints:
         assert ws.combined == []
         assert ws.proactive_messages == []
         assert ws.template_cards == [(frame, card)]
+
+    @pytest.mark.asyncio
+    async def test_open_question_text_is_not_followed_by_a_checkmark(self) -> None:
+        async def asks_in_text(msg: InboundMessage):
+            live = msg.channel_subject
+            assert live is not None
+            await ch.push_text(live, "猜城市\n你们那儿现在热不热？")
+            yield MessageEvent.completed()
+
+        ch = WeComChannel(processor=asks_in_text, config=_make_config())
+        ch._constraints.reply_timeout = 0
+        ch._constraints.timeout_strategy = "none"
+
+        async def _noop() -> None:
+            return None
+
+        ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+        ws = _FakeWSClient()
+        ch._ws_client = ws
+        frame = {"headers": {"req_id": "req-ask"}, "body": {}}
+        await ch.dispatch_inbound(_make_stream_payload(ws) | {"_frame": frame})
+
+        sent = [call["content"] for call in ws.calls]
+        sent.extend(
+            body.get("markdown", {}).get("content", "")
+            for _chat_id, body in ws.proactive_messages
+            if isinstance(body, dict)
+        )
+        assert sent == ["猜城市\n你们那儿现在热不热？"]
+        assert "✅" not in "".join(sent)
+
+    @pytest.mark.asyncio
+    async def test_silent_turn_still_acks_with_checkmark(self) -> None:
+        ch = WeComChannel(processor=_noop_processor, config=_make_config())
+        ch._constraints.reply_timeout = 0
+        ch._constraints.timeout_strategy = "none"
+
+        async def _noop() -> None:
+            return None
+
+        ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+        ws = _FakeWSClient()
+        ch._ws_client = ws
+        frame = {"headers": {"req_id": "req-silent"}, "body": {}}
+        await ch.dispatch_inbound(_make_stream_payload(ws) | {"_frame": frame})
+
+        assert [call["content"] for call in ws.calls] == ["✅"]
 
     @pytest.mark.asyncio
     async def test_approval_card_without_stream_uses_template_card(self) -> None:
@@ -1094,7 +1265,7 @@ async def test_wecom_click_replaces_buttons_with_unclickable_text() -> None:
     }
     await channel._on_message(frame)
     assert queued[0]["text"]["content"] == "/approve pend1 all"
-    assert updated[0]["replace_text"] == "已放通所有"
+    assert updated[0]["replace_text"] == "Allowed all"
     assert updated[0]["card_type"] == "button_interaction"
     assert [button["key"] for button in updated[0]["button_list"]] == ["settled"]
 
@@ -1188,3 +1359,92 @@ async def test_proactive_send_splits_oversized_markdown() -> None:
     assert len(sent) >= 2
     assert all(len(chunk.encode("utf-8")) <= 4096 for chunk in sent)
     assert all(chunk.count("```") % 2 == 0 for chunk in sent)
+
+
+@pytest.mark.asyncio
+async def test_vote_interaction_empty_submit_is_ignored() -> None:
+    """Clicking Submit on a vote_interaction card with no option checked is ignored."""
+    from unittest.mock import AsyncMock
+
+    channel = WeComChannel(processor=_noop_processor, config=_make_config())
+    ws = _FakeWSClient()
+    ws.update_template_card = AsyncMock()  # type: ignore[attr-defined]
+    channel._ws_client = ws
+    enqueued: list[object] = []
+    channel.set_enqueue_callback(enqueued.append)
+
+    frame = {
+        "cmd": "aibot_event_callback",
+        "headers": {"req_id": "req-empty-vote"},
+        "body": {
+            "msgid": "msg-empty-vote",
+            "msgtype": "event",
+            "chattype": "single",
+            "from": {"userid": "zhangsan"},
+            "event": {
+                "eventtype": "template_card_event",
+                "template_card_event": {
+                    "card_type": "vote_interaction",
+                    "task_id": "ask-empty-1",
+                    "event_key": "submit",
+                    "selected_items": {"selected_item": []},
+                },
+            },
+        },
+    }
+    await channel._on_template_card(frame)
+    assert enqueued == []
+    ws.update_template_card.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_open_question_replaces_open_stream_in_place() -> None:
+    """An open stream bubble (e.g. after a tool hint) is overwritten in place by push_text."""
+
+    async def asks_open_question(msg: InboundMessage):
+        yield MessageEvent.delta("先确认一下")
+        live = msg.channel_subject
+        assert live is not None
+        await ch.push_text(live, "猜城市\n你们那儿现在热不热？")
+        yield MessageEvent.completed()
+
+    ch = WeComChannel(processor=asks_open_question, config=_make_config())
+
+    async def _noop() -> None:
+        return None
+
+    ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+    ws = _FakeWSClient()
+    ch._ws_client = ws
+    await ch.handle_inbound(_make_stream_payload(ws))
+
+    assert len(ws.calls) == 2
+    assert ws.calls[0]["content"] in ch._constraints.placeholder_texts
+    assert ws.calls[0]["finish"] is False
+    assert ws.calls[1]["content"] == "猜城市\n你们那儿现在热不热？"
+    assert ws.calls[1]["finish"] is True
+    assert ws.calls[1]["stream_id"] == ws.calls[0]["stream_id"]
+
+
+@pytest.mark.asyncio
+async def test_error_path_does_not_emit_ellipsis_placeholder() -> None:
+    """An ellipsis-only waiting placeholder must not be sent as the final error text."""
+
+    async def explodes(_msg: InboundMessage):
+        yield MessageEvent.delta("partial")
+        raise RuntimeError("boom")
+
+    ch = WeComChannel(processor=explodes, config=_make_config())
+    ch._constraints.placeholder_texts = ["..."]
+
+    async def _noop() -> None:
+        return None
+
+    ch._acquire_rate_slot = _noop  # type: ignore[method-assign]
+    ws = _FakeWSClient()
+    ch._ws_client = ws
+    await ch.handle_inbound(_make_stream_payload(ws))
+
+    assert ws.calls
+    assert ws.calls[-1]["finish"] is True
+    assert ws.calls[-1]["content"] == "An unexpected error occurred."
