@@ -324,17 +324,18 @@ class TestWeixinChannelUnit:
         fake_api = SimpleNamespace(send_message=AsyncMock(side_effect=responses))
         ch._api = AsyncMock(return_value=fake_api)  # type: ignore[method-assign]
 
-        await ch._send_text(
-            ChannelSubject(
-                subject_id="wx_target_user",
-                metadata={
-                    "account_id": "acc_001",
-                    "from_user_id": "wx_target_user",
-                    "context_token": "ctx_stale",
-                },
-            ),
-            "cron ping",
-        )
+        with patch("octop_gateway.channels.weixin.channel._SEND_RETRY_BACKOFF_S", 0.0):
+            await ch._send_text(
+                ChannelSubject(
+                    subject_id="wx_target_user",
+                    metadata={
+                        "account_id": "acc_001",
+                        "from_user_id": "wx_target_user",
+                        "context_token": "ctx_stale",
+                    },
+                ),
+                "cron ping",
+            )
 
         assert fake_api.send_message.await_count == 2
         assert fake_api.send_message.await_args_list[1].kwargs["context_token"] == ""
@@ -601,3 +602,66 @@ async def test_typing_start_is_not_sent_after_the_turn_stops() -> None:
     ok = await ch._typing_once(_subject(), status=1, turn=turn)
     assert ok is False
     send_typing.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ret_code", [-2, -14])
+async def test_send_text_retries_without_any_context_token(ret_code: int) -> None:
+    """Proactive/hint sends with no context_token still retry once on ret -2/-14."""
+    ch = WeixinChannel(processor=_noop_processor, config=_make_config())
+    fake_api = SimpleNamespace(
+        send_message=AsyncMock(
+            side_effect=[
+                WeixinAPIError(ret=ret_code, errcode=ret_code, errmsg="prepare failed"),
+                SendMessageResponse(ret=0, message_id=2),
+            ]
+        )
+    )
+    ch._api = AsyncMock(return_value=fake_api)  # type: ignore[method-assign]
+
+    with patch("octop_gateway.channels.weixin.channel.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        await ch._send_text(_subject(), "proactive ping")
+
+    assert fake_api.send_message.await_count == 2
+    assert fake_api.send_message.await_args_list[0].kwargs["context_token"] == ""
+    assert fake_api.send_message.await_args_list[1].kwargs["context_token"] == ""
+    mock_sleep.assert_awaited_once()
+    assert mock_sleep.await_args.args[0] > 0
+
+
+@pytest.mark.asyncio
+async def test_send_text_retry_applies_backoff_and_caps_at_one_retry() -> None:
+    """Persistent ret=-2 backs off once and re-raises after the second attempt."""
+    ch = WeixinChannel(processor=_noop_processor, config=_make_config())
+    err = WeixinAPIError(ret=-2, errcode=-2, errmsg="prepare failed")
+    fake_api = SimpleNamespace(send_message=AsyncMock(side_effect=[err, err]))
+    ch._api = AsyncMock(return_value=fake_api)  # type: ignore[method-assign]
+
+    with (
+        patch("octop_gateway.channels.weixin.channel._SEND_RETRY_BACKOFF_S", 0.25),
+        patch("octop_gateway.channels.weixin.channel.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        pytest.raises(WeixinAPIError),
+    ):
+        await ch._send_text(_subject(), "cron ping")
+
+    assert fake_api.send_message.await_count == 2
+    mock_sleep.assert_awaited_once_with(0.25)
+
+
+@pytest.mark.asyncio
+async def test_send_text_does_not_retry_other_error_codes() -> None:
+    """Non-transient API errors fail on the first attempt with no sleep."""
+    ch = WeixinChannel(processor=_noop_processor, config=_make_config())
+    fake_api = SimpleNamespace(
+        send_message=AsyncMock(side_effect=WeixinAPIError(ret=-1, errcode=-1, errmsg="invalid request"))
+    )
+    ch._api = AsyncMock(return_value=fake_api)  # type: ignore[method-assign]
+
+    with (
+        patch("octop_gateway.channels.weixin.channel.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        pytest.raises(WeixinAPIError),
+    ):
+        await ch._send_text(_subject(), "cron ping")
+
+    assert fake_api.send_message.await_count == 1
+    mock_sleep.assert_not_awaited()
