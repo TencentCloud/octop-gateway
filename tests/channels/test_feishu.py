@@ -845,6 +845,55 @@ class TestFeishuChannelExtendedUnit:
         ch._last_ws_activity_at = time.time()
         assert ch._ws_is_unhealthy() is False
 
+    @pytest.mark.asyncio
+    async def test_ws_control_frame_hook_marks_pong_and_activity(self) -> None:
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        ch._last_ws_activity_at = 1.0
+        seen_frames: list[object] = []
+
+        async def _orig(frame: object) -> str:
+            seen_frames.append(frame)
+            return "ok"
+
+        client = SimpleNamespace(_handle_control_frame=_orig)
+        ch._install_ws_control_frame_hook(client)
+        result = await client._handle_control_frame("pong-frame")
+
+        assert result == "ok"
+        assert seen_frames == ["pong-frame"]
+        assert ch._ws_pong_seen is True
+        assert ch._last_ws_activity_at > 1.0
+
+    @pytest.mark.asyncio
+    async def test_ws_control_frame_hook_handles_sync_handler(self) -> None:
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        ch._last_ws_activity_at = 1.0
+        client = SimpleNamespace(_handle_control_frame=lambda frame: f"sync:{frame}")
+        ch._install_ws_control_frame_hook(client)
+
+        assert await client._handle_control_frame("pong") == "sync:pong"
+        assert ch._ws_pong_seen is True
+        assert ch._last_ws_activity_at > 1.0
+
+    def test_ws_uses_shorter_pong_staleness_threshold_once_seen(self) -> None:
+        import time
+
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        alive = MagicMock()
+        alive.is_alive.return_value = True
+        ch._ws_thread = alive
+        ch._ws_reconnecting_since = None
+        ch._last_ws_activity_at = time.time() - 700.0
+
+        assert ch._ws_is_unhealthy() is False
+
+        ch._ws_pong_seen = True
+        assert ch._ws_is_unhealthy() is True
+        assert "pong_stale=" in ch._ws_unhealthy_reason()
+
+        ch._last_ws_activity_at = time.time() - 100.0
+        assert ch._ws_is_unhealthy() is False
+
     def test_ws_loop_proxy_awaits_connection_on_its_own_thread(self) -> None:
         """Each thread drives its own connection through the shared module attribute.
 

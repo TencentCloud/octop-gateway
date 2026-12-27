@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import contextlib
+import inspect
 import json
 import logging
 import re
@@ -91,6 +92,9 @@ _WS_RECONNECT_STALE_SECONDS = 180.0
 # No message/reconnect activity for this long while the thread looks "fine"
 # usually means the SDK receive loop died without firing reconnect hooks.
 _WS_ACTIVITY_STALE_SECONDS = 3600.0
+# Once the SDK control-frame hook has observed a server PONG/control frame,
+# tighten staleness detection to 10 minutes instead of 1 hour.
+_WS_PONG_STALE_SECONDS = 600.0
 _WS_RESTART_BACKOFF_SECONDS = 5.0
 _WS_THREAD_JOIN_TIMEOUT = 10.0
 _WS_LOOP_PROXY_LOCK = threading.Lock()
@@ -379,6 +383,7 @@ class FeishuChannel(BaseChannel):
         self._ws_restart_lock = asyncio.Lock()
         self._ws_reconnecting_since: float | None = None
         self._last_ws_activity_at: float = 0.0
+        self._ws_pong_seen: bool = False
         self._ws_orphan_threads: list[Any] = []
         self._running = False
         self._main_loop: asyncio.AbstractEventLoop | None = None
@@ -535,6 +540,7 @@ class FeishuChannel(BaseChannel):
         # Generate a new session ID for this WebSocket connection
         self._ws_session_id = str(uuid.uuid4())
         self._ws_reconnecting_since = None
+        self._ws_pong_seen = False
         self._mark_ws_activity()
 
         event_handler = self._build_event_handler(lark)
@@ -554,6 +560,7 @@ class FeishuChannel(BaseChannel):
         # SDK reconnect hooks (fire on the WS thread's loop).
         self._ws_client.on_reconnecting = self._on_ws_reconnecting
         self._ws_client.on_reconnected = self._on_ws_reconnected
+        self._install_ws_control_frame_hook(self._ws_client)
 
         # lark-oapi WS client is blocking; run in a daemon thread
         self._ws_thread = threading.Thread(
@@ -703,6 +710,28 @@ class FeishuChannel(BaseChannel):
         """Record that the WS transport recently did something observable."""
         self._last_ws_activity_at = time.time()
 
+    def _install_ws_control_frame_hook(self, client: Any) -> None:
+        """Observe lark-oapi WS control frames as transport liveness."""
+        original = getattr(client, "_handle_control_frame", None)
+        if not callable(original):
+            return
+
+        async def _handle_control_frame_with_liveness(frame: Any) -> Any:
+            self._ws_pong_seen = True
+            self._mark_ws_activity()
+            result = original(frame)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        client._handle_control_frame = _handle_control_frame_with_liveness
+
+    def _ws_stale_threshold(self) -> tuple[float, str]:
+        """Return the staleness timeout and reason label for the current transport."""
+        if self._ws_pong_seen:
+            return _WS_PONG_STALE_SECONDS, "pong_stale"
+        return _WS_ACTIVITY_STALE_SECONDS, "activity_stale"
+
     def _on_ws_reconnecting(self) -> None:
         """Called by lark-oapi when the socket drops and reconnect starts."""
         self._ws_reconnecting_since = time.time()
@@ -782,8 +811,9 @@ class FeishuChannel(BaseChannel):
                 return f"reconnect_stale={age:.0f}s"
         if self._last_ws_activity_at > 0:
             idle = time.time() - self._last_ws_activity_at
-            if self._ws_reconnecting_since is None and idle >= _WS_ACTIVITY_STALE_SECONDS:
-                return f"activity_stale={idle:.0f}s"
+            threshold, label = self._ws_stale_threshold()
+            if self._ws_reconnecting_since is None and idle >= threshold:
+                return f"{label}={idle:.0f}s"
         return "unknown"
 
     def _ws_is_unhealthy(self) -> bool:
@@ -795,7 +825,8 @@ class FeishuChannel(BaseChannel):
             return (time.time() - self._ws_reconnecting_since) >= _WS_RECONNECT_STALE_SECONDS
         if self._last_ws_activity_at <= 0:
             return False
-        return (time.time() - self._last_ws_activity_at) >= _WS_ACTIVITY_STALE_SECONDS
+        threshold, _ = self._ws_stale_threshold()
+        return (time.time() - self._last_ws_activity_at) >= threshold
 
     async def _restart_ws_client(self) -> None:
         """Tear down and recreate the WS client while the channel stays running."""
