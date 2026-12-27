@@ -257,3 +257,58 @@ def test_split_markdown_chunks_balances_code_fences() -> None:
     assert "Intro paragraph" in chunks[0]
     assert chunks[1].startswith("```python\n")
     assert chunks[-1].endswith("Done.")
+
+
+class TestStripAtMention:
+    def test_default_strips_leading_mention_with_space_and_wecom_u2005(self) -> None:
+        from octop_gateway.utils import strip_at_mention
+
+        assert strip_at_mention("@小卡拉米 看看 github 上 TencentCloud/Octop 的 star") == (
+            "看看 github 上 TencentCloud/Octop 的 star"
+        )
+        assert strip_at_mention("@小卡拉米\u2005看看 github") == "看看 github"
+        assert strip_at_mention("@小卡拉米\u00a0看看 github") == "看看 github"
+        assert strip_at_mention("@小卡拉米\n看看 github") == "看看 github"
+
+    def test_default_preserves_second_mention_and_non_leading_mentions(self) -> None:
+        from octop_gateway.utils import strip_at_mention
+
+        assert strip_at_mention("@小卡拉米 @代码专家 看看 PR") == "@代码专家 看看 PR"
+        assert strip_at_mention("看看 @代码专家 的回复") == "看看 @代码专家 的回复"
+        assert strip_at_mention("foo@bar.com hello") == "foo@bar.com hello"
+        assert strip_at_mention("@小卡拉米") == ""
+
+    def test_bot_name_exact_strip_supports_spaces_mid_and_trailing(self) -> None:
+        from octop_gateway.utils import strip_at_mention
+
+        assert strip_at_mention("帮我看看 @小卡拉米", bot_name="小卡拉米") == "帮我看看"
+        assert strip_at_mention("@My Bot 看看 PR", bot_name="My Bot") == "看看 PR"
+        assert strip_at_mention("@小卡拉米 @代码专家 看看 PR", bot_name="@小卡拉米") == "@代码专家 看看 PR"
+        assert strip_at_mention("发给 foo@小卡拉米.com", bot_name="小卡拉米") == "发给 foo@小卡拉米.com"
+        assert strip_at_mention("@小卡拉米2 看看", bot_name="小卡拉米") == "@小卡拉米2 看看"
+        assert strip_at_mention("@代码专家 看看", bot_name="小卡拉米") == "@代码专家 看看"
+
+    def test_strip_at_mention_from_parts_mixed_and_empty_fallback(self) -> None:
+        from octop_gateway.utils import strip_at_mention_from_parts
+
+        mixed = [
+            TextContent(text="@小卡拉米\u2005看看这张图"),
+            ImageContent(url="https://example.com/a.png"),
+            TextContent(text="@代码专家 一起看"),
+        ]
+        cleaned = strip_at_mention_from_parts(mixed)
+        assert isinstance(cleaned[0], TextContent) and cleaned[0].text == "看看这张图"
+        assert isinstance(cleaned[1], ImageContent)
+        assert isinstance(cleaned[2], TextContent) and cleaned[2].text == "@代码专家 一起看"
+
+        only_mention_with_image = [
+            TextContent(text="@小卡拉米"),
+            ImageContent(url="https://example.com/a.png"),
+        ]
+        cleaned_img = strip_at_mention_from_parts(only_mention_with_image)
+        assert len(cleaned_img) == 1 and isinstance(cleaned_img[0], ImageContent)
+
+        only_mention = [TextContent(text="@小卡拉米")]
+        cleaned_empty = strip_at_mention_from_parts(only_mention)
+        assert len(cleaned_empty) == 1
+        assert isinstance(cleaned_empty[0], TextContent) and cleaned_empty[0].text == ""

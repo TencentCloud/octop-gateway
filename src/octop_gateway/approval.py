@@ -8,30 +8,35 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Literal
 
 ChoiceStyle = Literal["primary", "danger", "default"]
+_PROGRESS_SUFFIX_RE = re.compile(r" \(\d+/\d+\)$")
 
-# Used when the card was sent without a localized settled line.
+# Neutral English fallbacks when the host omits a localized settled label.
 _SETTLED_FALLBACK = {
-    "approve": "已批准",
-    "allow_tools": "已本会话允许",
-    "allow_all": "已放通所有",
-    "reject": "已拒绝",
+    "approve": "Approved",
+    "allow_tools": "Allowed",
+    "allow_all": "Allowed all",
+    "reject": "Rejected",
 }
-_WECOM_KEY_IDS = frozenset(_SETTLED_FALLBACK)
+_LEGACY_WECOM_KEY_IDS = frozenset(_SETTLED_FALLBACK)
+_WECOM_SETTLED_SEP = ".~"
 
 
 @dataclass(frozen=True)
 class ApprovalChoice:
-    """One button on an approval or question card."""
+    """One button or selectable option on an approval or question card."""
 
     choice_id: str
     label: str
     style: ChoiceStyle = "default"
     settled: str = ""
+    description: str = ""
+    value: str = ""
 
 
 @dataclass(frozen=True)
@@ -43,14 +48,17 @@ class ApprovalDecision:
     reply_text: str
     label: str
     first: bool
+    choice_ids: tuple[str, ...] = ()
+    values: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class ApprovalPrompt:
     """A permission approval or a structured question for the user.
 
-    ``choice_id`` values ``approve`` and ``reject`` resume a tool approval.
-    Any other id is the user's answer text for ``ask_user_question``.
+    ``choice_id`` values ``approve``, ``allow_tools``, ``allow_all``, and
+    ``reject`` resume a tool approval. Any other id is a question option id or
+    answer text for ``ask_user_question``.
     """
 
     request_id: str
@@ -61,16 +69,70 @@ class ApprovalPrompt:
     ack: str = ""
     reject_ack: str = ""
     number_hint: str = ""
+    multi_select: bool = False
+    submit_label: str = ""
+    fallback_text: str = ""
+
+
+def _question_options_markdown(prompt: ApprovalPrompt, *, include_plain_labels: bool = False) -> str:
+    """Format choice details when buttons cannot show descriptions or long labels."""
+    lines: list[str] = []
+    for index, choice in enumerate(prompt.choices, start=1):
+        desc = choice.description.strip()
+        label = choice.label.strip()
+        if desc:
+            lines.append(f"{index}. {label} — {desc}")
+        elif include_plain_labels and label:
+            lines.append(f"{index}. {label}")
+    return "\n".join(lines)
 
 
 def approval_fallback_text(prompt: ApprovalPrompt) -> str:
     """Plain-text rendering used when a channel has no native card."""
+    if prompt.fallback_text.strip():
+        return prompt.fallback_text.strip()
     lines = [prompt.title.strip(), prompt.body.strip()]
     for index, choice in enumerate(prompt.choices, start=1):
-        lines.append(f"{index}. {choice.label}")
-    if prompt.number_hint.strip():
+        desc = choice.description.strip()
+        if desc:
+            lines.append(f"{index}. {choice.label} — {desc}")
+        else:
+            lines.append(f"{index}. {choice.label}")
+    if prompt.choices and prompt.number_hint.strip():
         lines.append(prompt.number_hint.strip())
     return "\n".join(line for line in lines if line)
+
+
+def approval_callback_metadata(decision: ApprovalDecision) -> dict[str, object]:
+    """Structured callback metadata carried on ``InboundMessage.metadata``.
+
+    ``interaction`` is the host-neutral contract any upper layer can consume
+    directly without parsing reply text. The legacy ``octop_hitl_*`` keys are
+    kept alongside it for backwards compatibility.
+    """
+    choice_ids = list(decision.choice_ids) if decision.choice_ids else [decision.choice_id]
+    values = list(decision.values) if decision.values else [decision.reply_text]
+    return {
+        "interaction": {
+            "request_id": decision.request_id,
+            "choice_id": decision.choice_id,
+            "choice_ids": choice_ids,
+            "values": values,
+            "reply_text": decision.reply_text,
+        },
+        "octop_hitl_card_callback": True,
+        "octop_hitl_request_id": decision.request_id,
+        "octop_hitl_choice_id": decision.choice_id,
+    }
+
+
+def attach_callback_metadata(metadata: dict[str, object], raw_payload: object) -> None:
+    """Copy callback metadata injected by a channel handler into ``metadata``."""
+    if not isinstance(raw_payload, dict):
+        return
+    callback = raw_payload.get("_octop_hitl_callback")
+    if isinstance(callback, dict):
+        metadata.update(callback)
 
 
 def feishu_interactive_card(prompt: ApprovalPrompt) -> dict[str, object]:
@@ -90,15 +152,25 @@ def feishu_interactive_card(prompt: ApprovalPrompt) -> dict[str, object]:
                     "octop_approval_reject_ack": prompt.reject_ack,
                     "octop_approval_title": prompt.title[:100],
                     "octop_approval_body": prompt.body[:500],
-                    "octop_approval_settled": settled_label(choice.choice_id, choice.settled),
+                    "octop_approval_settled": settled_label(choice.choice_id, choice.settled or choice.label),
                 },
             }
         )
+    body_text = prompt.body[:8000] or prompt.title
+    if prompt.kind == "question":
+        details = _question_options_markdown(prompt, include_plain_labels=False)
+        if details:
+            body_text = f"{body_text}\n\n{details}"[:8000]
     elements: list[dict[str, object]] = [
-        {"tag": "div", "text": {"tag": "lark_md", "content": prompt.body[:8000] or prompt.title}},
+        {"tag": "div", "text": {"tag": "lark_md", "content": body_text}},
     ]
     if actions:
-        elements.append({"tag": "action", "actions": actions})
+        if prompt.kind == "question":
+            # Stack question choices one per row so Chinese labels are not squished.
+            for action in actions:
+                elements.append({"tag": "action", "actions": [action]})
+        else:
+            elements.append({"tag": "action", "actions": actions})
     return {
         "config": {"wide_screen_mode": True, "update_multi": True},
         "header": {"title": {"tag": "plain_text", "content": prompt.title[:100]}},
@@ -106,8 +178,75 @@ def feishu_interactive_card(prompt: ApprovalPrompt) -> dict[str, object]:
     }
 
 
+def _truncate_title(title: str, limit: int) -> str:
+    """Truncate *title* to *limit* chars while preserving a trailing `` (k/n)`` progress suffix."""
+    text = title.strip()
+    if len(text) <= limit:
+        return text
+    match = _PROGRESS_SUFFIX_RE.search(text)
+    if match:
+        suffix = match.group(0)
+        head_budget = limit - len(suffix)
+        if head_budget >= 2:
+            return f"{text[: head_budget - 1].rstrip()}…{suffix}"
+        if head_budget == 1:
+            return f"{text[:1]}{suffix}"
+    return text[:limit]
+
+
 def wecom_template_card(prompt: ApprovalPrompt) -> dict[str, object]:
-    """WeCom template card body for ``button_interaction``."""
+    """WeCom template card body.
+
+    Tool approvals use ``button_interaction`` (compact short actions).
+    Structured questions (``kind == "question"``) use ``vote_interaction`` so
+    each option occupies its own full-width row without horizontal squishing
+    and multi-select maps natively to checkbox mode 1.
+    """
+    body = prompt.body.strip()
+    head, sep, rest = body.partition("\n")
+    main_title: dict[str, str] = {"title": _truncate_title(prompt.title, 26)}
+    sub_title = ""
+    if sep:
+        if head.strip():
+            main_title["desc"] = head.strip()[:30]
+        sub_title = rest.strip()[:112]
+    elif len(body) <= 30:
+        main_title["desc"] = body
+    else:
+        sub_title = body[:112]
+
+    if prompt.kind == "question":
+        options: list[dict[str, object]] = [
+            {
+                "id": wecom_button_key(choice.choice_id, choice.settled),
+                "text": choice.label[:30],
+                "is_checked": False,
+            }
+            for choice in prompt.choices[:20]
+        ]
+        details = _question_options_markdown(prompt, include_plain_labels=False)
+        if details:
+            combined = f"{sub_title}\n{details}" if sub_title else details
+            sub_title = combined[:112]
+        submit_text = (prompt.submit_label.strip() or "Submit")[:20]
+        card: dict[str, object] = {
+            "card_type": "vote_interaction",
+            "main_title": main_title,
+            "task_id": prompt.request_id[:128],
+            "checkbox": {
+                "question_key": "answer",
+                "option_list": options,
+                "mode": 1 if prompt.multi_select else 0,
+            },
+            "submit_button": {
+                "text": submit_text,
+                "key": "submit",
+            },
+        }
+        if sub_title:
+            card["sub_title_text"] = sub_title
+        return card
+
     buttons: list[dict[str, object]] = []
     for choice in prompt.choices[:6]:
         style = 1 if choice.style == "primary" else 3 if choice.style == "danger" else 2
@@ -118,19 +257,7 @@ def wecom_template_card(prompt: ApprovalPrompt) -> dict[str, object]:
                 "key": wecom_button_key(choice.choice_id, choice.settled),
             }
         )
-    body = prompt.body.strip()
-    head, sep, rest = body.partition("\n")
-    main_title: dict[str, str] = {"title": prompt.title[:26]}
-    sub_title = ""
-    if sep:
-        if head.strip():
-            main_title["desc"] = head.strip()[:30]
-        sub_title = rest.strip()[:112]
-    elif len(body) <= 30:
-        main_title["desc"] = body
-    else:
-        sub_title = body[:112]
-    card: dict[str, object] = {
+    card = {
         "card_type": "button_interaction",
         "main_title": main_title,
         "task_id": prompt.request_id[:128],
@@ -141,8 +268,20 @@ def wecom_template_card(prompt: ApprovalPrompt) -> dict[str, object]:
     return card
 
 
+def qq_prompt_text(prompt: ApprovalPrompt) -> str:
+    """Markdown body for a QQ inline-keyboard approval or question card."""
+    parts = [part for part in (prompt.title.strip(), prompt.body.strip()) if part]
+    if prompt.kind == "question":
+        need_list = any(len(choice.label.strip()) > 10 or choice.description.strip() for choice in prompt.choices)
+        details = _question_options_markdown(prompt, include_plain_labels=need_list)
+        if details:
+            parts.append(details)
+    return "\n\n".join(parts)
+
+
 def qq_keyboard(prompt: ApprovalPrompt) -> dict[str, object]:
     """QQ inline keyboard. Button clicks arrive as ``INTERACTION_CREATE``."""
+    per_row = 2 if prompt.kind == "approval" else (1 if len(prompt.choices) <= 5 else 2)
     rows: list[dict[str, object]] = []
     row: list[dict[str, object]] = []
     for choice in prompt.choices[:25]:
@@ -161,7 +300,7 @@ def qq_keyboard(prompt: ApprovalPrompt) -> dict[str, object]:
                         {
                             "request_id": prompt.request_id,
                             "choice_id": choice.choice_id,
-                            "settled": settled_label(choice.choice_id, choice.settled),
+                            "settled": settled_label(choice.choice_id, choice.settled or choice.label),
                         },
                         ensure_ascii=False,
                     ),
@@ -170,12 +309,42 @@ def qq_keyboard(prompt: ApprovalPrompt) -> dict[str, object]:
                 "group_id": prompt.request_id[:64],
             }
         )
-        if len(row) == 5:
+        if len(row) == per_row:
             rows.append({"buttons": row})
             row = []
     if row:
         rows.append({"buttons": row})
     return {"content": {"rows": rows}}
+
+
+def telegram_prompt_text(prompt: ApprovalPrompt) -> str:
+    """Plain-text header for a Telegram inline-keyboard prompt."""
+    parts = [part for part in (prompt.title.strip(), prompt.body.strip()) if part]
+    if prompt.kind == "question":
+        details = _question_options_markdown(prompt, include_plain_labels=False)
+        if details:
+            parts.append(details)
+    return "\n\n".join(parts)
+
+
+class PromptRegistry:
+    """Remember recently sent prompts so short choice ids resolve back to labels."""
+
+    def __init__(self, limit: int = 1000) -> None:
+        self._prompts: OrderedDict[str, ApprovalPrompt] = OrderedDict()
+        self._limit = limit
+
+    def remember(self, prompt: ApprovalPrompt) -> None:
+        request_id = prompt.request_id.strip()
+        if not request_id:
+            return
+        self._prompts[request_id] = prompt
+        self._prompts.move_to_end(request_id)
+        while len(self._prompts) > self._limit:
+            self._prompts.popitem(last=False)
+
+    def get(self, request_id: str) -> ApprovalPrompt | None:
+        return self._prompts.get(request_id.strip())
 
 
 class SettledRequests:
@@ -201,23 +370,32 @@ class SettledRequests:
 def settled_label(choice_id: str, explicit: str = "", *, limit: int = 40) -> str:
     """Short result line shown after a button is pressed."""
     text = explicit.strip() or _SETTLED_FALLBACK.get(choice_id) or choice_id
-    return text[:limit] or "已处理"
+    return text[:limit] or "Done"
 
 
 def wecom_button_key(choice_id: str, settled: str) -> str:
-    """Button key. A localized result is appended for the known approval ids."""
+    """Button key with an optional encoded settled label for any host choice id."""
     choice_id = choice_id[:64]
     settled = settled.strip()
-    if not settled or choice_id not in _WECOM_KEY_IDS:
+    if not settled or settled == choice_id or _WECOM_SETTLED_SEP in choice_id:
         return choice_id[:128]
     token = base64.urlsafe_b64encode(settled.encode()).decode().rstrip("=")
-    return f"{choice_id}.{token}"[:128]
+    encoded = f"{choice_id}{_WECOM_SETTLED_SEP}{token}"
+    return encoded if len(encoded) <= 128 else choice_id[:128]
 
 
 def unpack_wecom_choice(raw: str) -> tuple[str, str]:
     """Split a WeCom button key into the choice id and an optional result line."""
+    if _WECOM_SETTLED_SEP in raw:
+        choice_id, _sep, token = raw.partition(_WECOM_SETTLED_SEP)
+        if choice_id and token:
+            try:
+                settled = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
+            except (ValueError, UnicodeDecodeError):
+                return choice_id, ""
+            return choice_id, settled
     choice_id, sep, token = raw.partition(".")
-    if not sep or choice_id not in _WECOM_KEY_IDS or not token:
+    if not sep or choice_id not in _LEGACY_WECOM_KEY_IDS or not token:
         return raw, ""
     try:
         settled = base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)).decode()
@@ -226,9 +404,27 @@ def unpack_wecom_choice(raw: str) -> tuple[str, str]:
     return choice_id, settled
 
 
-def wecom_settled_card(request_id: str, label: str) -> dict[str, object]:
+def wecom_settled_card(
+    request_id: str,
+    label: str,
+    *,
+    card_type: str = "button_interaction",
+) -> dict[str, object]:
     """Card WeCom renders as grey text that cannot be clicked again."""
     text = settled_label("", label, limit=20)
+    if card_type == "vote_interaction":
+        return {
+            "card_type": "vote_interaction",
+            "main_title": {"title": text, "desc": ""},
+            "task_id": request_id[:128],
+            "checkbox": {
+                "question_key": "answer",
+                "option_list": [{"id": "settled", "text": text, "is_checked": True}],
+                "mode": 0,
+            },
+            "submit_button": {"text": text, "key": "settled"},
+            "replace_text": text,
+        }
     return {
         "card_type": "button_interaction",
         "main_title": {"title": text, "desc": ""},
@@ -298,23 +494,74 @@ def dingtalk_settled_card_params(title: str, body: str, label: str) -> dict[str,
     }
 
 
+def _resolve_prompt_choices(
+    prompt: ApprovalPrompt | None,
+    request_id: str,
+    choice_id: str,
+    explicit: str,
+) -> tuple[str, str, tuple[str, ...], tuple[str, ...]]:
+    """Resolve one or more clicked choice ids using *prompt* when available.
+
+    Works identically for both ``approval`` and ``question`` prompts: an explicit
+    ``choice.value`` supplied by the host always wins over legacy slash defaults.
+    """
+    if prompt is None or not prompt.choices:
+        reply = choice_reply_text(request_id, choice_id)
+        return reply, settled_label(choice_id, explicit), (choice_id,), (reply,)
+
+    by_id = {c.choice_id: c for c in prompt.choices}
+    if choice_id in by_id:
+        picked = by_id[choice_id]
+        if picked.value.strip():
+            reply = picked.value.strip()
+        elif prompt.kind == "question":
+            reply = (picked.label or picked.choice_id).strip()
+        else:
+            reply = choice_reply_text(request_id, choice_id)
+        label = settled_label(picked.choice_id, explicit or picked.settled or picked.label)
+        return reply, label, (choice_id,), (reply,)
+
+    # Multi-select callbacks join multiple option ids with "; ".
+    tokens = [part.strip() for part in choice_id.split(";") if part.strip()]
+    if len(tokens) > 1 and all(tok in by_id for tok in tokens):
+        replies = [(by_id[tok].value or by_id[tok].label or tok).strip() for tok in tokens]
+        labels = [by_id[tok].label.strip() or tok for tok in tokens]
+        clean_replies = tuple(r for r in replies if r)
+        joined_reply = "; ".join(clean_replies) or choice_id
+        joined_label = explicit.strip() or ", ".join(labels)
+        return joined_reply, settled_label(choice_id, joined_label), tuple(tokens), clean_replies or (joined_reply,)
+
+    reply = choice_reply_text(request_id, choice_id)
+    return reply, settled_label(choice_id, explicit), (choice_id,), (reply,)
+
+
 def accept_click(
     settled: SettledRequests,
     request_id: str,
     choice_id: str,
     explicit: str = "",
+    *,
+    prompt: ApprovalPrompt | None = None,
 ) -> ApprovalDecision | None:
-    """Claim a click once and turn it into the reply the host already understands."""
+    """Claim a click once and resolve its reply text, label, and structured values."""
     request_id = request_id.strip()
     choice_id = choice_id.strip()
     if not request_id or not choice_id or choice_id == "settled":
         return None
+    reply_text, label, choice_ids, values = _resolve_prompt_choices(
+        prompt,
+        request_id,
+        choice_id,
+        explicit,
+    )
     return ApprovalDecision(
         request_id,
         choice_id,
-        choice_reply_text(request_id, choice_id),
-        settled_label(choice_id, explicit),
+        reply_text,
+        label,
         settled.claim(request_id),
+        choice_ids=choice_ids,
+        values=values,
     )
 
 

@@ -630,7 +630,7 @@ class WeixinChannel(BaseChannel):
         return {"type": item_type, item_key: inner}
 
     async def _send_media_fallback_unlocked(self, subject: ChannelSubject) -> None:
-        await self._dispatch_text(subject, "媒体发送失败，请稍后重试。", prepaid_first=True)
+        await self._dispatch_text(subject, "媒体发送失败。请稍后重试。", prepaid_first=True)
 
     async def fetch_remote_media(self, url: str) -> tuple[bytes, str]:
         """Download media URLs, attaching iLink bot auth headers when available."""

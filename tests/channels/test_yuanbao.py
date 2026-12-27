@@ -928,5 +928,47 @@ async def test_send_local_media_failure_emits_visible_text_marker(monkeypatch: p
     assert proto._get_string(content_fields, 1) == "[File: report.pdf (local file upload failed)]"
 
 
+def test_yuanbao_group_strips_bot_mention_and_keeps_dm_mention() -> None:
+    channel = YuanbaoChannel(
+        processor=_noop_processor,
+        config=YuanbaoConfig(app_key="app-key", app_secret="app-secret"),
+    )
+    group_msg = channel.parse_inbound(
+        {
+            "callback_command": "Group.CallbackAfterSendMsg",
+            "group_code": "grp-1",
+            "from_account": "user-1",
+            "msg_id": "m-grp-1",
+            "msg_body": [{"msg_type": proto.MSG_TYPE_TEXT, "msg_content": {"text": "@小卡拉米\u2005看看 star"}}],
+        }
+    )
+    assert group_msg.text == "看看 star"
+
+    dm_msg = channel.parse_inbound(
+        {
+            "callback_command": "C2C.CallbackAfterSendMsg",
+            "from_account": "user-1",
+            "msg_id": "m-dm-1",
+            "msg_body": [{"msg_type": proto.MSG_TYPE_TEXT, "msg_content": {"text": "@代码专家 看看 star"}}],
+        }
+    )
+    assert dm_msg.text == "@代码专家 看看 star"
+
+    named_channel = YuanbaoChannel(
+        processor=_noop_processor,
+        config=YuanbaoConfig(app_key="app-key", app_secret="app-secret", bot_name="小卡拉米"),
+    )
+    named_group = named_channel.parse_inbound(
+        {
+            "callback_command": "Group.CallbackAfterSendMsg",
+            "group_code": "grp-1",
+            "from_account": "user-1",
+            "msg_id": "m-grp-2",
+            "msg_body": [{"msg_type": proto.MSG_TYPE_TEXT, "msg_content": {"text": "请 @代码专家 协助 @小卡拉米"}}],
+        }
+    )
+    assert named_group.text == "请 @代码专家 协助"
+
+
 def time_left() -> float:
     return asyncio.get_event_loop().time() + 600

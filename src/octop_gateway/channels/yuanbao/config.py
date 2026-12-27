@@ -38,6 +38,7 @@ class YuanbaoConfig(ChannelConfig):
     api_domain: str = ""
     ws_url: str = ""
     route_env: str = ""
+    bot_name: str = ""
 
     # Legacy/compat fields. They are retained so old stored configs can still
     # be loaded, but live Yuanbao connections use app_key/app_secret.

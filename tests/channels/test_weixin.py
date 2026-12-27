@@ -616,7 +616,7 @@ async def test_weixin_media_failure_is_not_delivery_success() -> None:
         pytest.raises(RuntimeError, match="Weixin media delivery failed"),
     ):
         await ch._send_media(subject, FileContent(filename="paper.pdf"))
-    notification.assert_awaited_once_with(subject, "媒体发送失败，请稍后重试。", prepaid_first=True)
+    notification.assert_awaited_once_with(subject, "媒体发送失败。请稍后重试。", prepaid_first=True)
 
 
 @pytest.mark.asyncio

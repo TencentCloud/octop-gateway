@@ -54,6 +54,7 @@ from octop_gateway.models import (
     TextContent,
     VideoContent,
 )
+from octop_gateway.utils import strip_at_mention_from_parts
 
 logger = logging.getLogger(__name__)
 
@@ -903,6 +904,9 @@ class YuanbaoChannel(BaseChannel):
                 text = str(content_map.get("text") or content_map.get("desc") or "")
                 if text:
                     content_parts.append(TextContent(text=text))
+
+        if is_group and content_parts:
+            content_parts = strip_at_mention_from_parts(content_parts, bot_name=self._config.bot_name)
 
         if not content_parts:
             content_parts.append(TextContent(text=""))
