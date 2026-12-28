@@ -20,6 +20,13 @@ from typing import Any, Literal
 import aiohttp
 
 from octop_gateway.channel import BaseChannel, ChannelConfig, MessageProcessor
+from octop_gateway.channels.dingtalk_a2ui import (
+    A2UI_FLOW_ERROR,
+    A2UI_FLOW_FINISH,
+    A2UI_FLOW_PROCESSING,
+    DingTalkA2UICard,
+    new_out_update_id,
+)
 from octop_gateway.constraints import ChannelConstraints, ReplyTimeoutGuard, tool_hint_message
 from octop_gateway.models import (
     AudioContent,
@@ -81,11 +88,21 @@ class DingTalkConfig(ChannelConfig):
         channel_id: Optional explicit channel ID; auto-generated UUID if omitted.
         tenant_id: Optional tenant identifier for multi-tenant deployments.
         streaming_mode: 'card' to stream via DingTalk AI Markdown card (auto-falling
-            back to webhook/OpenAPI if unpermitted), or 'off' for buffered Markdown.
+            back to webhook/OpenAPI if unpermitted), 'a2ui' to stream one A2UI
+            progress card (CollapsiblePanel execution panel + final Markdown
+            answer, falling back to buffered Markdown if unavailable), or 'off'
+            for buffered Markdown.
         ai_card_template_id: DingTalk AI Markdown card template ID.
         approval_card_template_id: Optional DingTalk interactive card template ID
             for native approval button callbacks.
         stream_update_interval: Minimum seconds between streaming updates.
+        a2ui_running_title: Panel title while the A2UI card is processing. Keep
+            the ``[AIGenerating]`` prefix so DingTalk renders the generating state.
+        a2ui_done_title: Panel title once the A2UI turn finishes.
+        a2ui_failed_title: Panel title when the A2UI turn fails.
+        a2ui_status_text: Timeline summary shown inside the collapsed A2UI panel
+            while processing.
+        a2ui_show_steps: Show public tool steps inside the A2UI panel timeline.
         bot_name: Optional bot display name for exact ``@mention`` stripping in
             group chats. When omitted, group messages strip the leading ``@token``.
     """
@@ -97,6 +114,11 @@ class DingTalkConfig(ChannelConfig):
     ai_card_template_id: str = _DEFAULT_AI_CARD_TEMPLATE_ID
     approval_card_template_id: str = ""
     stream_update_interval: float = 0.4
+    a2ui_running_title: str = "[AIGenerating]正在处理你的问题…"
+    a2ui_done_title: str = "已完成"
+    a2ui_failed_title: str = "处理失败"
+    a2ui_status_text: str = "正在处理中…"
+    a2ui_show_steps: bool = True
     bot_name: str = ""
 
     @property
@@ -147,6 +169,7 @@ class DingTalkChannel(BaseChannel):
         self._stream_session_id: str | None = None
         self._seen_messages: OrderedDict[str, None] = OrderedDict()
         self._ai_card_unavailable: bool = False
+        self._a2ui_unavailable: bool = False
         self._active_stream_cards: dict[str, _ActiveDingTalkStream] = {}
         self._tool_hint_at: dict[str, float] = {}
 
@@ -843,10 +866,338 @@ class DingTalkChannel(BaseChannel):
             state.body_text = ""
             await self._send_text(subject, final_body)
 
+    # =========================================================================
+    # A2UI progress card (CollapsiblePanel + final Markdown answer)
+    # =========================================================================
+
+    def _build_a2ui_open_space_delivery(self, subject: ChannelSubject) -> dict[str, Any] | None:
+        """Build A2UI card ``openSpaceId`` and deliver model for DM or group.
+
+        The A2UI create endpoint only accepts forwarding disabled, so the
+        ``*OpenSpaceModel`` blocks are omitted (no forwarding by default).
+        """
+        meta = subject.metadata or {}
+        is_group = subject.chat_type == "group" or str(meta.get("conversation_type", "1")) == "2"
+        if is_group:
+            conv_id = str(meta.get("conversation_id") or subject.subject_id or "").strip()
+            if not conv_id:
+                return None
+            return {
+                "openSpaceId": f"dtv1.card//IM_GROUP.{conv_id}",
+                "imGroupOpenDeliverModel": {"robotCode": self._config.effective_robot_code},
+            }
+        user_id = str(meta.get("sender_id") or meta.get("to_handle") or subject.subject_id or "").strip()
+        if not user_id:
+            return None
+        return {
+            "openSpaceId": f"dtv1.card//IM_ROBOT.{user_id}",
+            "imRobotOpenDeliverModel": {"robotCode": self._config.effective_robot_code},
+        }
+
+    async def _a2ui_create(self, subject: ChannelSubject, card: DingTalkA2UICard) -> str | None:
+        """Create and deliver the A2UI running-frame card; return ``outTrackId``."""
+        space = self._build_a2ui_open_space_delivery(subject)
+        if space is None:
+            return None
+        track_id = f"a2ui-{uuid.uuid4().hex}"
+        body = card.creation_payload(track_id=track_id, space=space)
+        try:
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            self._mark_receipt_attempted()
+            async with http.post(
+                f"{_API_BASE}/v1.0/card/ai/instances/createAndDeliver",
+                headers=headers,
+                json=body,
+            ) as resp:
+                status = resp.status
+                raw = await resp.text()
+            if status not in (200, 201):
+                logger.warning(
+                    "DingTalk A2UI card unavailable (HTTP %d): %s; falling back to Markdown",
+                    status,
+                    raw[:200],
+                )
+                self._a2ui_unavailable = True
+                return None
+            try:
+                data = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                data = {}
+            if isinstance(data, dict):
+                if data.get("success") is False:
+                    logger.warning("DingTalk A2UI card creation rejected: %s", raw[:200])
+                    return None
+                result = data.get("result")
+                if isinstance(result, dict):
+                    deliveries = result.get("deliverResults")
+                    if isinstance(deliveries, list):
+                        for item in deliveries:
+                            if isinstance(item, dict) and item.get("success") is False:
+                                logger.warning(
+                                    "DingTalk A2UI card delivery failed: %s",
+                                    item.get("errorMsg", item),
+                                )
+                                return None
+            self.note_outbound()
+            self._mark_receipt_delivered()
+            return track_id
+        except (aiohttp.ClientError, TimeoutError, RuntimeError):
+            logger.warning("DingTalk A2UI card creation failed; falling back to Markdown", exc_info=True)
+            self._a2ui_unavailable = True
+            return None
+
+    async def _a2ui_update(
+        self,
+        track_id: str,
+        messages: list[str],
+        *,
+        flow_status: str = "PROCESSING",
+        annotations: list[dict[str, str]] | None = None,
+    ) -> bool:
+        """Push one incremental update (or terminal frame) to an A2UI card."""
+        if not track_id or not messages:
+            return False
+        body: dict[str, Any] = {
+            "outTrackId": track_id,
+            "outUpdateId": new_out_update_id(),
+            "flowStatus": flow_status,
+            "a2uiMessages": messages,
+        }
+        if annotations:
+            body["a2uiAnnotations"] = annotations
+        try:
+            http = await self._ensure_http()
+            headers = await self._get_auth_headers()
+            self._mark_receipt_attempted()
+            async with http.put(
+                f"{_API_BASE}/v1.0/card/ai/instances/update",
+                headers=headers,
+                json=body,
+            ) as resp:
+                if resp.status not in (200, 201, 204):
+                    text = await resp.text()
+                    logger.warning("DingTalk A2UI card update failed (HTTP %d): %s", resp.status, text[:200])
+                    return False
+            self.note_outbound()
+            self._mark_receipt_delivered()
+            return True
+        except (aiohttp.ClientError, TimeoutError, RuntimeError):
+            logger.warning("DingTalk A2UI card update failed", exc_info=True)
+            return False
+
+    @staticmethod
+    def _a2ui_tool_label(event: MessageEvent) -> str:
+        meta = event.metadata or {}
+        for key in ("tool_hint_text", "tool_name"):
+            value = str(meta.get(key) or "").strip()
+            if value:
+                return value
+        return "tool"
+
+    @staticmethod
+    def _strip_think_text(text: str) -> str:
+        cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL)
+        return cleaned.strip()
+
+    async def _process_inbound_a2ui(
+        self,
+        message: InboundMessage,
+        subject: ChannelSubject,
+        card: DingTalkA2UICard,
+    ) -> bool:
+        """Stream one turn into a single DingTalk A2UI card.
+
+        The running frame was already delivered by :meth:`_a2ui_create`. Thinking
+        events are never rendered; tool events become public step lines and the
+        visible answer text is streamed into the ``answer`` Markdown component.
+        """
+        track_id = card.track_id
+        if not track_id:
+            return False
+        interval = max(0.1, float(self._config.stream_update_interval))
+        answer_parts: list[str] = []
+        delta_buffer: list[str] = []
+        in_think_tag = False
+        filter_failed = False
+        answer_published = False
+        last_edit_at = 0.0
+        succeeded = False
+        events: Any = None
+
+        def _append_delta(chunk: str) -> bool:
+            nonlocal filter_failed, in_think_tag
+            if not chunk or filter_failed:
+                return False
+            visible = chunk
+            if in_think_tag:
+                end_idx = visible.find("</think>")
+                if end_idx == -1:
+                    return False
+                visible = visible[end_idx + len("</think>") :]
+                in_think_tag = False
+            if "<think>" in visible:
+                visible = re.sub(r"<think>.*?</think>", "", visible, flags=re.DOTALL)
+                start_idx = visible.find("<think>")
+                if start_idx != -1:
+                    visible = visible[:start_idx]
+                    in_think_tag = True
+            if not visible:
+                return False
+            filtered = self._filter_outbound_text(visible, clean=False)
+            if filtered is None:
+                filter_failed = True
+                return False
+            if filtered:
+                delta_buffer.append(filtered)
+                return True
+            return False
+
+        def _visible_answer() -> str:
+            parts = [part.strip() for part in answer_parts if part and part.strip()]
+            pending = "".join(delta_buffer).strip()
+            if pending:
+                parts.append(pending)
+            return "\n\n".join(parts).strip()
+
+        async def _update(
+            messages: list[str],
+            *,
+            flow_status: str | None = None,
+            annotations: list[dict[str, str]] | None = None,
+        ) -> bool:
+            nonlocal last_edit_at
+            if not messages:
+                return True
+            status = flow_status or A2UI_FLOW_PROCESSING
+            ok = await self._a2ui_update(track_id, messages, flow_status=status, annotations=annotations)
+            if ok:
+                last_edit_at = time.monotonic()
+            return ok
+
+        async def _commit_answer(*, force: bool = False) -> None:
+            nonlocal answer_published
+            if filter_failed:
+                return
+            text = _visible_answer()
+            if not text or text == card.answer:
+                return
+            if not force and answer_published and (time.monotonic() - last_edit_at) < interval:
+                return
+            if await _update(card.on_answer(text)):
+                answer_published = True
+
+        def _commit_pending_to_parts() -> None:
+            pending = "".join(delta_buffer).strip()
+            delta_buffer.clear()
+            if pending:
+                answer_parts.append(pending)
+
+        try:
+            events = self._processor(message)
+            async for event in events:
+                ev_text = extract_text(event.content)
+                ev_media = extract_media(event.content)
+                if event.type == MessageEventType.DELTA and ev_text:
+                    if _append_delta(ev_text):
+                        await _commit_answer()
+                elif event.type in (MessageEventType.THINKING, MessageEventType.THINKING_DELTA):
+                    # Thinking stays on Octop's side; the card only shows progress.
+                    continue
+                elif event.type == MessageEventType.TOOL_START:
+                    if self._config.a2ui_show_steps:
+                        await _update(card.on_tool_start(self._a2ui_tool_label(event)))
+                elif event.type == MessageEventType.TOOL_END:
+                    if self._config.a2ui_show_steps:
+                        await _update(card.on_tool_end(self._a2ui_tool_label(event)))
+                elif event.type == MessageEventType.FLUSH:
+                    in_think_tag = False
+                    await _commit_answer(force=True)
+                    _commit_pending_to_parts()
+                elif event.type == MessageEventType.MESSAGE:
+                    await _commit_answer(force=True)
+                    _commit_pending_to_parts()
+                    if ev_text:
+                        visible = self._strip_think_text(ev_text)
+                        filtered_message = self._filter_outbound_text(visible) if visible else ""
+                        if filtered_message is None:
+                            filter_failed = True
+                        elif filtered_message.strip():
+                            answer_parts.append(filtered_message.strip())
+                            await _commit_answer(force=True)
+                    for media in ev_media:
+                        await self._send_media(subject, media)
+                elif event.type == MessageEventType.ERROR:
+                    error_text = event.error or "An unexpected error occurred."
+                    await _update(card.fail(message=error_text), flow_status=A2UI_FLOW_ERROR)
+                    return False
+                elif event.type == MessageEventType.COMPLETED:
+                    succeeded = True
+                    break
+
+            if succeeded and not filter_failed:
+                tail = self._finish_outbound_text_filter(clean=False)
+                if tail is None:
+                    filter_failed = True
+                elif tail:
+                    delta_buffer.append(tail)
+            elif filter_failed:
+                self._suppress_outbound_text_filter_finish()
+
+            if filter_failed:
+                await self._a2ui_update(track_id, card.fail(), flow_status=A2UI_FLOW_ERROR)
+                return False
+
+            _commit_pending_to_parts()
+            final_answer = _visible_answer()
+            finished = await self._a2ui_update(
+                track_id,
+                card.finish(answer=final_answer),
+                flow_status=A2UI_FLOW_FINISH,
+                annotations=card.annotations(),
+            )
+            if not finished and final_answer:
+                # The card update failed; deliver the answer as a plain Markdown reply.
+                await self._send_text(subject, final_answer)
+            return succeeded
+        except Exception:  # pylint: disable=broad-except
+            logger.exception(
+                "Error processing DingTalk A2UI card: channel=%s session=%s",
+                self.channel_id,
+                message.channel_session_id,
+            )
+            if filter_failed:
+                self._suppress_outbound_text_filter_finish()
+            try:
+                await self._a2ui_update(track_id, card.fail(), flow_status=A2UI_FLOW_ERROR)
+            except Exception:  # pylint: disable=broad-except
+                logger.debug("Failed to mark DingTalk A2UI card as failed", exc_info=True)
+            return False
+        finally:
+            if events is not None:
+                await close_event_stream(events)
+
     async def _process_inbound(self, message: InboundMessage, subject: ChannelSubject) -> bool:
-        """Stream via DingTalk AI Markdown card when available, with automatic fallback."""
+        """Stream via A2UI card, DingTalk AI Markdown card, or buffered Markdown."""
+        mode = (self._config.streaming_mode or "").strip().lower()
+        if mode == "a2ui" and not self._a2ui_unavailable:
+            card = DingTalkA2UICard(
+                surface_id=f"octop-{uuid.uuid4().hex[:20]}",
+                running_title=self._config.a2ui_running_title,
+                done_title=self._config.a2ui_done_title,
+                failed_title=self._config.a2ui_failed_title,
+                status_text=self._config.a2ui_status_text,
+                show_steps=self._config.a2ui_show_steps,
+            )
+            track_id = await self._a2ui_create(subject, card)
+            if track_id:
+                return await self._process_inbound_a2ui(message, subject, card)
+            # A2UI card unavailable (permission, feature flag, delivery failure):
+            # fall through to the buffered Markdown path below.
+
         use_ai_card = (
-            (self._config.streaming_mode or "").strip().lower() == "card"
+            mode == "card"
             and not self._ai_card_unavailable
             and bool(self._config.ai_card_template_id)
             and bool(self._access_token or (self._config.app_key and self._config.app_secret))
