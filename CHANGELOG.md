@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 钉钉通道新增 A2UI 进度卡片模式（`streaming_mode="a2ui"`）：收到消息即发送一张折叠的 `CollapsiblePanel` 运行帧并在标题显示生成中状态，思考过程不上卡片，工具调用以公开步骤展示，答案以 Markdown 流式写入并在完成后保留可展开的执行面板；A2UI 接口不可用时自动回退为普通 Markdown 回复。
+
 ### 修复
 
 - QQ 私聊和群聊发送 MP4 视频时，若视频上传失败且有本地数据，自动尝试以普通文件发送一次。
