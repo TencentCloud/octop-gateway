@@ -1023,3 +1023,25 @@ async def test_persist_media_part_drops_url_when_fetch_fails_or_returns_html(tmp
     assert html_part.local_path is None
     assert html_part.url == ""
     assert list(tmp_path.rglob("*")) == []
+
+
+@pytest.mark.asyncio
+async def test_handle_inbound_error_path_send_failure_does_not_escape() -> None:
+    """Fallback sends inside _process_inbound's except block must not escape."""
+    attempts: list[str] = []
+
+    async def failing_processor(msg: InboundMessage) -> AsyncIterator[MessageEvent]:
+        del msg
+        yield MessageEvent.delta("partial reply")
+        raise RuntimeError("processor boom")
+
+    class AlwaysFailSendChannel(EchoChannel):
+        async def _send_text(self, subject: ChannelSubject, text: str) -> None:
+            del subject
+            attempts.append(text)
+            raise RuntimeError("outbound ret=-2")
+
+    ch = AlwaysFailSendChannel(processor=failing_processor)
+    await ch.handle_inbound("hello")
+
+    assert attempts == ["partial reply", "An error occurred while processing your message."]

@@ -67,6 +67,7 @@ _CDN_MARKER_PREFIX = "weixin-cdn:"
 # Session lifecycle
 _SESSION_EXPIRED_CODE = -14
 _AUTH_FAILED_CODE = -2
+_SEND_RETRY_BACKOFF_S = 1.0
 # getUpdates -14 means the iLink session expired and must be re-established by
 # re-scanning the QR. Pausing avoids hammering the API with calls that keep
 # failing; the channel reports "disconnected" to the dashboard meanwhile.
@@ -414,7 +415,7 @@ class WeixinChannel(BaseChannel):
         context_token = self._resolve_context_token(account.account_id, user_id, meta)
         api = await self._api(account)
         last_error: Exception | None = None
-        for _attempt in range(2):
+        for attempt in range(2):
             try:
                 resp = await api.send_message(
                     to_user_id=user_id,
@@ -446,8 +447,16 @@ class WeixinChannel(BaseChannel):
                     exc.errcode,
                     exc.errmsg,
                 )
-                if context_token and exc.ret in (_SESSION_EXPIRED_CODE, _AUTH_FAILED_CODE):
-                    context_token = ""
+                if attempt == 0 and exc.ret in (_SESSION_EXPIRED_CODE, _AUTH_FAILED_CODE):
+                    if context_token:
+                        logger.warning(
+                            "WeixinChannel send ret=%s for %s — retrying without context_token",
+                            exc.ret,
+                            user_id[:12],
+                        )
+                        context_token = ""
+                    if _SEND_RETRY_BACKOFF_S > 0:
+                        await asyncio.sleep(_SEND_RETRY_BACKOFF_S)
                     continue
                 raise
             except Exception:

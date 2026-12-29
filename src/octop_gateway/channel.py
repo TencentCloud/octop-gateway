@@ -1146,8 +1146,8 @@ class BaseChannel(ABC):
             # Flush anything accumulated before error
             if delta_buffer:
                 full_text = "".join(delta_buffer)
-                await self._rate_limited_send(subject, full_text)
-            await self._rate_limited_send(
+                await self._safe_send(subject, full_text)
+            await self._safe_send(
                 subject,
                 "An error occurred while processing your message.",
             )
@@ -1160,6 +1160,20 @@ class BaseChannel(ABC):
             if events is not None:
                 await close_event_stream(events)
         return processing_succeeded
+
+    async def _safe_send(self, subject: ChannelSubject, text: str) -> bool:
+        """Best-effort send for error-path fallbacks; never raises."""
+        try:
+            await self._rate_limited_send(subject, text)
+            return True
+        except Exception:  # pylint: disable=broad-except
+            logger.warning(
+                "Fallback send failed: channel=%s subject=%s",
+                self.channel_id,
+                subject.subject_id,
+                exc_info=True,
+            )
+            return False
 
     @staticmethod
     def _mark_receipt_attempted() -> None:
