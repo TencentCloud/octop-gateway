@@ -10,6 +10,7 @@ Inbound media follows the same scheme in reverse.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -99,21 +100,24 @@ async def encrypt_and_upload(
         return None
 
     try:
-        async with session.post(
-            upload_url, data=encrypted, headers={"Content-Type": "application/octet-stream"}
-        ) as resp:
-            if resp.status not in (200, 201, 204):
-                body = await resp.text()
-                logger.warning("Weixin CDN upload failed: http=%s body=%.200s", resp.status, body)
-                return None
-            encrypted_param = resp.headers.get("x-encrypted-param", "")
-            if not encrypted_param:
-                logger.warning("Weixin CDN upload response missing x-encrypted-param")
-                return None
-            return encrypted_param
+        for attempt in range(3):
+            async with session.post(
+                upload_url, data=encrypted, headers={"Content-Type": "application/octet-stream"}
+            ) as resp:
+                if resp.status in (200, 201, 204):
+                    encrypted_param = resp.headers.get("x-encrypted-param", "")
+                    if not encrypted_param:
+                        logger.warning("Weixin CDN upload response missing x-encrypted-param")
+                        return None
+                    return encrypted_param
+                logger.warning("Weixin CDN upload failed: http=%s", resp.status)
+                if resp.status not in (500, 502, 503, 504) or attempt == 2:
+                    return None
+            await asyncio.sleep(0.5 * (2**attempt))
     except (aiohttp.ClientError, TimeoutError):
         logger.exception("Weixin CDN upload error")
         return None
+    return None
 
 
 def build_upload_url(upload_param: str, filekey: str) -> str:

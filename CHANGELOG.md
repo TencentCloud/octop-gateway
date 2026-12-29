@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 修复
 
+- 微信 iLink 媒体 CDN 上传失败时有限重试，发送失败提示并向调用方报告失败，避免将文字提示误判为媒体投递成功。
 - QQ 私聊和群聊发送 MP4 视频时，若视频上传失败且有本地数据，自动尝试以普通文件发送一次。
 
 ## [1.0.8] - 2026-12-18
