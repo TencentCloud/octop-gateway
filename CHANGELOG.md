@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-12-31
+
+### 修复
+
+- QQ 私聊和群聊发送 MP4 视频时，若视频上传失败且有本地数据，自动尝试以普通文件发送一次。
+
 ## [1.0.8] - 2026-12-18
 
 ### 新增
