@@ -245,6 +245,22 @@ class TestDebouncer:
         assert set(debouncer.pending_keys) == {"k1", "k2"}
 
 
+@pytest.mark.parametrize("marker", ["`", "~"])
+def test_split_markdown_chunks_preserves_outer_fence(marker: str) -> None:
+    from octop_gateway.utils import split_markdown_chunks
+
+    outer = marker * 4
+    inner = marker * 3
+    body = f"{outer}markdown\n{inner}python\n" + "print(42)\n" * 40 + f"{inner}\n{outer}\nDone."
+    chunks = split_markdown_chunks(body, 100)
+    assert len(chunks) > 1
+    for chunk in chunks[:-1]:
+        assert len(chunk) <= 100
+        assert chunk.endswith(f"\n{outer}")
+    assert all(chunk.startswith(f"{outer}markdown\n") for chunk in chunks[1:])
+    assert chunks[-1].endswith("Done.")
+
+
 def test_split_markdown_chunks_balances_code_fences() -> None:
     from octop_gateway.utils import split_markdown_chunks
 
