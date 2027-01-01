@@ -49,6 +49,25 @@ async def noop(_message):
     yield MessageEvent.completed()
 
 
+@pytest.mark.asyncio
+async def test_private_link_is_one_direct_url_button():
+    ch = channel()
+    link = MessageEvent.private_link("Open report", "https://chat.example.org/session/example")
+    await ch._deliver_event(subject(private=False), link)
+    await ch._deliver_event(subject(), MessageEvent.private_link("Unsafe", "javascript:alert(1)"))
+    ch._app.bot.send_message.assert_not_awaited()
+    await ch._deliver_event(subject(), link)
+    ch._app.bot.send_message.assert_awaited_once()
+    button = ch._app.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+    assert button.url == "https://chat.example.org/session/example"
+    assert button.callback_data is None
+    ch._app.bot.send_message.side_effect = [BadRequest("unsupported button"), None]
+    await ch._deliver_event(subject(), link)
+    plain = ch._app.bot.send_message.await_args.kwargs
+    assert "https://chat.example.org/session/example" in plain["text"]
+    assert not plain.get("reply_markup")
+
+
 def channel(processor=noop, **config):
     result = TelegramChannel(processor, config=TelegramConfig(bot_token="secret", show_typing=False, **config))
     result._bot_id, result._bot_username = 99, "OurBot"

@@ -219,6 +219,11 @@ class MessageEvent(BaseModel):
         )
 
     @classmethod
+    def private_link(cls, label: str, url: str) -> MessageEvent:
+        """Host-generated navigation. Never interpret model text as a button."""
+        return cls(metadata={"private_link": {"label": label, "url": url}})
+
+    @classmethod
     def delta(cls, text: str, **kwargs: Any) -> MessageEvent:
         """Create a DELTA event (streaming text fragment).
 
