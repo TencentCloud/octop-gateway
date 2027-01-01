@@ -1,5 +1,13 @@
 # Channel Specification (`octop-gateway`)
 
+## Private navigation links
+
+Hosts can emit `MessageEvent.private_link(label, url)` to link back to an authenticated conversation. Construct the HTTPS URL from trusted application settings and check recipient access in the host. Never turn assistant text into a private link event. The destination must require its usual authentication and authorization.
+
+The gateway drops these events outside direct conversations. It applies the outbound text filter and rate limit before delivery. A changed label or URL is sent only as filtered text. Feishu and Telegram provide native buttons with a text fallback on rejection. Other adapters inherit the text fallback. An adapter with a custom streaming loop must forward the event to `_deliver_private_link` after flushing pending text.
+
+## Channel conventions
+
 Every channel MUST follow these conventions consistently.
 
 1. **Inherit `BaseChannel`** — every channel subclasses it.

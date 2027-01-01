@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 新增
+
+- 飞书和 Telegram 私聊支持宿主提供的 HTTPS 链接按钮。平台拒绝按钮时改发文字链接，群聊不发送此类链接。
+
 ## [1.0.9] - 2026-12-31
 
 ### 修复
