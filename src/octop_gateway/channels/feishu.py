@@ -1121,6 +1121,28 @@ class FeishuChannel(BaseChannel):
             decision.label,
         )
 
+    async def _send_private_link(self, subject: ChannelSubject, label: str, url: str) -> None:
+        card = {
+            "elements": [
+                {
+                    "tag": "action",
+                    "actions": [
+                        {
+                            "tag": "button",
+                            "type": "primary",
+                            "text": {"tag": "plain_text", "content": label},
+                            "url": url,
+                        }
+                    ],
+                }
+            ]
+        }
+        delivered, _ = await self._deliver_with_id(
+            subject, msg_type="interactive", content=json.dumps(card, ensure_ascii=False)
+        )
+        if not delivered:
+            await super()._send_private_link(subject, label, url)
+
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         """Send a message to Feishu as a 'post' with markdown support.
 
@@ -1665,6 +1687,9 @@ class FeishuChannel(BaseChannel):
                         timeout_guard.cancel()
                     await _flush_thinking()
                     await _flush_deltas(reset_stream=True)
+                    if "private_link" in event.metadata and not filter_failed:
+                        await self._deliver_private_link(subject, event)
+                        continue
                     if ev_text:
                         await _send_filtered(ev_text)
                     if not filter_failed:

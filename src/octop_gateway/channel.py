@@ -1309,6 +1309,35 @@ class BaseChannel(ABC):
         should override this to call their platform API.
         """
 
+    async def _send_private_link(self, subject: ChannelSubject, label: str, url: str) -> None:
+        """Fallback for channels without a native link button."""
+        await self._send_text(subject, f"{label}\n{url}")
+
+    async def _deliver_private_link(self, subject: ChannelSubject, event: MessageEvent) -> None:
+        link = event.metadata.get("private_link")
+        if subject.chat_type != "direct" or not isinstance(link, dict):
+            return
+        label, url = link.get("label"), link.get("url")
+        if not isinstance(label, str) or not label.strip() or len(label) > 80:
+            return
+        if not isinstance(url, str) or len(url) > 2048 or any(c.isspace() for c in url):
+            return
+        try:
+            target = urlparse(url)
+            if target.scheme != "https" or not target.hostname or target.username is not None:
+                return
+        except ValueError:
+            return
+        text = f"{label}\n{url}"
+        filtered = self._filter_outbound_text(text, clean=True)
+        if not filtered or not filtered.strip():
+            return
+        await self._acquire_rate_slot()
+        if filtered != text:
+            await self._send_text(subject, filtered)
+        else:
+            await self._send_private_link(subject, label, url)
+
     async def _deliver_event(
         self,
         subject: ChannelSubject,
@@ -1350,6 +1379,9 @@ class BaseChannel(ABC):
             return
 
         # MessageEventType.MESSAGE — deliver content
+        if "private_link" in event.metadata:
+            await self._deliver_private_link(subject, event)
+            return
         if not event.content:
             return
 

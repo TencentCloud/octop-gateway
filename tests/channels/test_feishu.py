@@ -20,7 +20,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -65,6 +65,29 @@ async def _noop_processor(msg: InboundMessage):
 
 class TestFeishuChannelUnit:
     """Unit tests for Feishu channel logic."""
+
+    @pytest.mark.asyncio
+    async def test_private_link_filter_and_card(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from octop_gateway.models import MessageEvent
+
+        ch = FeishuChannel(processor=_noop_processor, config=_make_config())
+        send = AsyncMock(return_value=(True, "id"))
+        monkeypatch.setattr(ch, "_deliver_with_id", send)
+        subject = ChannelSubject(subject_id="reader", chat_type="direct")
+        event = MessageEvent.private_link("Open report", "https://chat.example.org/session/123")
+        await ch._deliver_event(subject, event)
+        assert send.await_args.kwargs["msg_type"] == "interactive"
+        card = json.loads(send.await_args.kwargs["content"])
+        assert card["elements"][0]["actions"][0]["url"] == "https://chat.example.org/session/123"
+        send.side_effect = [(False, ""), (True, "post")]
+        await ch._deliver_event(subject, event)
+        assert send.await_args.kwargs["msg_type"] == "post"
+        assert "https://chat.example.org/session/123" in send.await_args.kwargs["content"]
+        send.side_effect = None
+        monkeypatch.setattr(ch, "_filter_outbound_text", lambda *_a, **_kw: "filtered")
+        await ch._deliver_event(subject, event)
+        assert send.await_args.kwargs["msg_type"] == "post"
+        assert "https:" not in send.await_args.kwargs["content"]
 
     def test_channel_id(self) -> None:
         ch = FeishuChannel(processor=_noop_processor, config=_make_config())

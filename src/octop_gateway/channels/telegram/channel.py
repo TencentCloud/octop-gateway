@@ -546,6 +546,20 @@ class TelegramChannel(BaseChannel):
         except TelegramError:
             logger.debug("Telegram typing indicator failed")
 
+    async def _send_private_link(self, subject: ChannelSubject, label: str, url: str) -> None:
+        if not self._app:
+            return
+        try:
+            await self._request(
+                self._app.bot.send_message,
+                chat_id=int(subject.metadata.get("chat_id") or subject.subject_id),
+                text=label,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(label, url=url)]]),
+                **self._send_options(subject, text=True),
+            )
+        except BadRequest:
+            await super()._send_private_link(subject, label, url)
+
     async def _send_text(self, subject: ChannelSubject, text: str) -> None:
         if not self._app or not text.strip():
             return
